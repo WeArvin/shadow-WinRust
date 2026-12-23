@@ -12,6 +12,13 @@ pub(super) fn noop() -> UndoOutcome { UndoOutcome { remaining: None, completed: 
 pub(super) fn cancelled(remaining: UndoAction) -> UndoOutcome { UndoOutcome { remaining: Some(remaining), completed: None, error: None } }
 pub(super) fn failed(remaining: UndoAction, error: String) -> UndoOutcome { UndoOutcome { remaining: Some(remaining), completed: None, error: Some(error) } }
 
+/// The redo record for a restored bin item: same record, but `orig` is where restore really put it.
+fn redo_item(it: &recycle::Item, restored: PathBuf) -> recycle::Item {
+    let mut done = it.clone();
+    done.orig = restored;
+    done
+}
+
 fn perform_undo(h: HWND, action: &UndoAction) -> UndoOutcome {
     match action {
         UndoAction::Rename { from, to } => {
@@ -31,11 +38,15 @@ fn perform_undo(h: HWND, action: &UndoAction) -> UndoOutcome {
             let mut remaining = Vec::new();
             let mut failed_text = Vec::new();
             for it in items {
-                if let Err(e) = recycle::restore(it) {
-                    failed_text.push(format!("{}: {e}", it.orig.display()));
-                    remaining.push(it.clone());
-                } else {
-                    completed.push(it.clone());
+                match recycle::restore(it) {
+                    // Redo must recycle the file restore actually put back: when a newer file took the
+                    // original name, restore lands at "name (2).ext" and that, not the newer file at
+                    // `orig`, is what a redo may delete (A2-01).
+                    Ok(restored) => completed.push(redo_item(it, restored)),
+                    Err(e) => {
+                        failed_text.push(format!("{}: {e}", it.orig.display()));
+                        remaining.push(it.clone());
+                    }
                 }
             }
             UndoOutcome {
@@ -178,3 +189,28 @@ pub(crate) fn redo_last(h: HWND) {
     drain_pending();
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redo_recycles_the_restored_copy_not_the_newer_file_at_the_old_name() {
+        // A2-01: report.txt was deleted, a newer report.txt took its name, undo restores the old
+        // one as "report (2).txt"; the redo record must point at the restored copy.
+        let d = std::env::temp_dir().join(format!("rx-undo-redo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("report.txt"), "newer").unwrap();
+        fs::write(d.join("$Rreport.txt"), "older").unwrap();
+        fs::write(d.join("$Ireport.txt"), "info").unwrap();
+        let it = recycle::Item {
+            info: d.join("$Ireport.txt"), data: d.join("$Rreport.txt"), orig: d.join("report.txt"),
+            size: 5, deleted: 1, dir: false, icon: -1,
+        };
+        let restored = recycle::restore(&it).unwrap();
+        assert_eq!(restored, d.join("report (2).txt"));
+        assert_eq!(redo_item(&it, restored).orig, d.join("report (2).txt"), "redo deletes the restored file, never the newer one");
+        assert_eq!(fs::read_to_string(d.join("report.txt")).unwrap(), "newer");
+        let _ = fs::remove_dir_all(&d);
+    }
+}

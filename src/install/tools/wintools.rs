@@ -94,7 +94,7 @@ fn wt_open_with() -> Result<(), String> {
     Ok(())
 }
 
-fn wt_open_without() {
+fn wt_open_without() -> Result<(), String> {
     for (prog, app, _, _, exts) in WT_TYPES {
         for e in exts {
             let _ = run("reg", &["delete", &format!(r"HKLM\SOFTWARE\Classes\.{e}\OpenWithProgids"), "/v", prog, "/f"]);
@@ -103,12 +103,19 @@ fn wt_open_without() {
         let _ = run("reg", &["delete", &format!(r"HKLM\SOFTWARE\Classes\{prog}"), "/f"]);
     }
     let _ = run("reg", &["delete", r"HKLM\SOFTWARE\WinRust\wintools", "/f"]);
+    // A1-04: a surviving registration points at the deleted exe; report it instead of succeeding.
+    for (prog, _, _, _, _) in WT_TYPES {
+        let key = format!(r"HKLM\SOFTWARE\Classes\{prog}");
+        if i18n::reg::exists(&key, None) {
+            return Err(tf!("не удалось удалить {key}", "could not delete {key}", tw: "無法刪除 {key}"));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn wt_uninstall() -> Result<(), String> {
     wt_restore()?; // first: with the exe gone, Notepad and the rest would not start at all
     wt_links(true);
-    wt_open_without();
-    tool_remove("wintools.exe", &wt_dir(), None);
-    Ok(())
+    wt_open_without()?;
+    tool_remove("wintools.exe", &wt_dir(), None)
 }

@@ -5,7 +5,7 @@ use super::*;
 
 pub(super) static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
-pub(super) fn appdata_file(name: &str) -> PathBuf {
+pub(crate) fn appdata_file(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(name)
 }
 

@@ -46,8 +46,8 @@ pub(crate) unsafe fn mod_got(h: HWND, file: &str, checked: bool, text: Option<St
         t!("⚠ Не проверено модератором: ставьте, только если доверяете автору", "⚠ Not checked by a moderator: install only if you trust the author", ja: "⚠ モデレーター未確認: 作者を信頼できる場合のみインストールしてください", pt: "⚠ Não verificado por um moderador: instale só se confiar no autor", zh: "⚠ 未经审核：仅在信任作者时安装", es: "⚠ Sin revisar por un moderador: instálalo solo si confías en el autor", de: "⚠ Nicht von einem Moderator geprüft: Installieren Sie ihn nur, wenn Sie dem Autor vertrauen", fr: "⚠ Non vérifié par un modérateur : installez-le uniquement si vous faites confiance à son auteur", tr: "⚠ Moderatör kontrolünden geçmedi: yalnızca yazara güveniyorsan yükle", tw: "⚠ 未經審核人員檢查：僅在信任作者時安裝", uk: "⚠ Не перевірено модератором: установлюйте, лише якщо довіряєте автору")
     };
     let body = if file.ends_with(".rhai") {
-        let perms = match script::check(&text) {
-            Ok(sc) => sc.perms.describe(),
+        let (perms, registers) = match script::check(&text) {
+            Ok(sc) => (sc.perms.describe(), registrations(&sc)),
             Err(e) => return note(&tf!("Мод {file} содержит ошибку:\n{e}", "The mod {file} has an error:\n{e}", ja: "MOD {file} にエラーがあります:\n{e}", pt: "O mod {file} tem um erro:\n{e}", zh: "模组 {file} 有错误：\n{e}", es: "El mod {file} tiene un error:\n{e}", de: "Der Mod {file} enthält einen Fehler:\n{e}", fr: "Le mod {file} contient une erreur :\n{e}", tr: "{file} modunda hata var:\n{e}", tw: "模組 {file} 發生錯誤：\n{e}", uk: "Мод {file} містить помилку:\n{e}"), MB_ICONERROR),
         };
         let head = |k| script::header(&text, k).unwrap_or("").to_string();
@@ -56,7 +56,7 @@ pub(crate) unsafe fn mod_got(h: HWND, file: &str, checked: bool, text: Option<St
         } else {
             tf!("Просит разрешения:\n• {}", "Asks for:\n• {}", ja: "必要な権限:\n• {}", pt: "Pede permissão para:\n• {}", zh: "需要的权限：\n• {}", es: "Pide:\n• {}", de: "Verlangt:\n• {}", fr: "Demande les autorisations suivantes :\n• {}", tr: "İstenen izinler:\n · {}", tw: "要求權限：\n• {}", uk: "Запитує дозволи:\n• {}", perms.join("\n• "))
         };
-        tf!("{}\nАвтор: {}\n{}\n\n{can}\n\nСкрипт-мод работает в песочнице WinRust: не запускает программы и не трогает ваши файлы.", "{}\nAuthor: {}\n{}\n\n{can}\n\nScript mods run in the WinRust sandbox: they cannot start programs or touch your files.", ja: "{}\n作者: {}\n{}\n\n{can}\n\nスクリプト MOD は WinRust のサンドボックスで動作し、プログラムの起動やファイルへのアクセスはできません。", pt: "{}\nAutor: {}\n{}\n\n{can}\n\nMods de script rodam na sandbox da WinRust: não iniciam programas nem mexem nos seus arquivos.", zh: "{}\n作者：{}\n{}\n\n{can}\n\n脚本模组在 WinRust 沙盒中运行：不能启动程序，也碰不到你的文件。", es: "{}\nAutor: {}\n{}\n\n{can}\n\nLos mods de script se ejecutan en el entorno aislado de WinRust: no pueden abrir programas ni tocar tus archivos.", de: "{}\nAutor: {}\n{}\n\n{can}\n\nSkript-Mods laufen in der WinRust-Sandbox: Sie können keine Programme starten und Ihre Dateien nicht anfassen.", fr: "{}\nAuteur : {}\n{}\n\n{can}\n\nLes mods scriptés s’exécutent dans l’environnement isolé de WinRust : ils ne peuvent ni lancer de programmes ni accéder à vos fichiers.", tr: "{}\nYazar: {}\n{}\n\n{can}\n\nBetik modları WinRust sandbox'ında çalışır: program başlatamaz veya dosyalarına dokunamaz.", tw: "{}\n作者：{}\n{}\n\n{can}\n\n指令碼模組在 WinRust 沙箱中執行：無法啟動程式，也無法存取您的檔案。", uk: "{}\nАвтор: {}\n{}\n\n{can}\n\nСкрипт-мод працює в пісочниці WinRust: не запускає програми і не чіпає ваші файли.", head("name"), head("author"), head("description"))
+        tf!("{}\nАвтор: {}\n{}\n\n{can}{registers}\n\nСкрипт-мод работает в песочнице WinRust: не запускает программы и не трогает ваши файлы.", "{}\nAuthor: {}\n{}\n\n{can}{registers}\n\nScript mods run in the WinRust sandbox: they cannot start programs or touch your files.", ja: "{}\n作者: {}\n{}\n\n{can}{registers}\n\nスクリプト MOD は WinRust のサンドボックスで動作し、プログラムの起動やファイルへのアクセスはできません。", pt: "{}\nAutor: {}\n{}\n\n{can}{registers}\n\nMods de script rodam na sandbox da WinRust: não iniciam programas nem mexem nos seus arquivos.", zh: "{}\n作者：{}\n{}\n\n{can}{registers}\n\n脚本模组在 WinRust 沙盒中运行：不能启动程序，也碰不到你的文件。", es: "{}\nAutor: {}\n{}\n\n{can}{registers}\n\nLos mods de script se ejecutan en el entorno aislado de WinRust: no pueden abrir programas ni tocar tus archivos.", de: "{}\nAutor: {}\n{}\n\n{can}{registers}\n\nSkript-Mods laufen in der WinRust-Sandbox: Sie können keine Programme starten und Ihre Dateien nicht anfassen.", fr: "{}\nAuteur : {}\n{}\n\n{can}{registers}\n\nLes mods scriptés s’exécutent dans l’environnement isolé de WinRust : ils ne peuvent ni lancer de programmes ni accéder à vos fichiers.", tr: "{}\nYazar: {}\n{}\n\n{can}{registers}\n\nBetik modları WinRust sandbox'ında çalışır: program başlatamaz veya dosyalarına dokunamaz.", tw: "{}\n作者：{}\n{}\n\n{can}{registers}\n\n指令碼模組在 WinRust 沙箱中執行：無法啟動程式，也無法存取您的檔案。", uk: "{}\nАвтор: {}\n{}\n\n{can}{registers}\n\nСкрипт-мод працює в пісочниці WinRust: не запускає програми і не чіпає ваші файли.", head("name"), head("author"), head("description"))
     } else {
         let what: Vec<String> = mods::parse(&text).iter().map(|m| match m {
             Mod::Hotkey { cmd, .. } => format!("{}  {cmd}", t!("клавиши:", "hotkey:", ja: "ホットキー:", pt: "atalho:", zh: "快捷键：", es: "atajo:", de: "Hotkey:", fr: "raccourci clavier :", tr: "kısayol:", tw: "快速鍵：", uk: "клавіші:")),
@@ -77,6 +77,41 @@ pub(crate) unsafe fn mod_got(h: HWND, file: &str, checked: bool, text: Option<St
         Err(e) => note(&e, MB_ICONERROR),
     }
     store_win::refresh();
+}
+
+/// What a script mod registers, for the install dialog: consent used to show only permissions, so a
+/// "no permissions" mod could still squat global hotkeys and read every search query unseen (A4-02).
+fn registrations(sc: &script::Script) -> String {
+    use winrust_common::{t, tf};
+    let mut parts = vec![];
+    if !sc.hotkeys.is_empty() {
+        let combos: Vec<&str> = sc.hotkeys.iter().map(|(c, _)| c.as_str()).collect();
+        parts.push(tf!("горячие клавиши: {}", "hotkeys: {}", tw: "快速鍵：{}", combos.join(", ")));
+    }
+    if !sc.commands.is_empty() {
+        parts.push(tf!("команд: {}", "commands: {}", tw: "命令：{}", sc.commands.len()));
+    }
+    if !sc.every.is_empty() || !sc.at.is_empty() {
+        parts.push(tf!("таймеров: {}", "timers: {}", tw: "計時器：{}", sc.every.len() + sc.at.len()));
+    }
+    if !sc.on.is_empty() {
+        let names: Vec<&str> = sc.on.iter().map(|(n, _)| n.as_str()).collect();
+        parts.push(tf!("события: {}", "events: {}", tw: "事件：{}", names.join(", ")));
+    }
+    if !sc.widgets.is_empty() {
+        parts.push(tf!("виджетов на панели: {}", "bar widgets: {}", tw: "工作列小工具：{}", sc.widgets.len()));
+    }
+    if !sc.search.is_empty() {
+        parts.push(t!("читает текст поиска", "reads the search text", tw: "讀取搜尋文字").to_string());
+    }
+    if !sc.expand.is_empty() {
+        parts.push(tf!("сокращений текста: {}", "text expansions: {}", tw: "文字擴展：{}", sc.expand.len()));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        tf!("\nРегистрирует: {}.", "\nRegisters: {}.", tw: "\n註冊：{}。", parts.join(", "))
+    }
 }
 
 /// The `startup` lines: at the card's own start (logon) and when their mod is installed.

@@ -58,6 +58,22 @@ pub(crate) fn marker_outdated(recorded: &str, own: &str) -> bool {
     ver(recorded.trim()).zip(ver(own)).is_some_and(|(recorded, own)| own > recorded)
 }
 
+/// A1-02: stage 2 (applying the embedded plugins of the release in `version.txt`) is decided from
+/// state, never from a substring of stage 1's message. Plugins are pending while `plugins.txt` differs
+/// from `version.txt`; they can only be applied by the `WinRust.exe` of that release, so hand over to
+/// the installed self (`autoupdate apply`) whenever this process is not that exe: an older watcher
+/// whose self was swapped under it (including a partial first run completed by a later one, where the
+/// done-list no longer names WinRust.exe), a hand-run installer of the same version, or the standalone
+/// updater (which must never apply its own payload). Running as the installed self of the recorded
+/// version applies in-process instead.
+pub(crate) fn stage2_via_self(version_txt: &str, plugins_txt: &str, own: &str, running_is_self_exe: bool, standalone: bool) -> bool {
+    let v = version_txt.trim();
+    if v.is_empty() || plugins_txt.trim() == v {
+        return false; // no release recorded, or its plugins are already applied
+    }
+    standalone || marker_outdated(own, v) || (own.trim() == v && !running_is_self_exe)
+}
+
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
 }
@@ -149,6 +165,26 @@ mod tests {
         assert!(!marker_outdated("v0.8.5", "v0.8.5"));
         assert!(!marker_outdated("v0.8.6", "v0.8.5"));
         assert!(!marker_outdated("", "v0.8.5"));
+    }
+
+    #[test]
+    fn stage2_is_decided_from_state_not_the_stage1_message() {
+        // partial update completed by a later run: watcher still v0.8.4, release v0.8.5 recorded,
+        // plugins still v0.8.4 -> the new self must apply them (the old substring check stalled here)
+        assert!(stage2_via_self("v0.8.5\n", "v0.8.4", "v0.8.4", true, false));
+        // same, after a failed first stage 2: still pending, still handed over on the next run
+        assert!(stage2_via_self("v0.8.5", "v0.8.4", "v0.8.4", true, false));
+        // plugins already applied: nothing to hand over
+        assert!(!stage2_via_self("v0.8.5", "v0.8.5", "v0.8.4", true, false));
+        // running as the installed self of the recorded version: apply in-process
+        assert!(!stage2_via_self("v0.8.5", "v0.8.4", "v0.8.5", true, false));
+        // hand-run installer of the recorded version, not the installed self: hand over
+        assert!(stage2_via_self("v0.8.5", "v0.8.4", "v0.8.5", false, false));
+        // standalone updater never applies its own payload
+        assert!(stage2_via_self("v0.8.5", "v0.8.4", "v0.8.5", false, true));
+        // no release recorded yet (stage 1 still incomplete): stage 2 must not run
+        assert!(!stage2_via_self("", "v0.8.4", "v0.8.4", true, false));
+        assert!(!stage2_via_self("v0.8.4", "v0.8.4", "v0.8.4", true, false));
     }
 
     #[test]

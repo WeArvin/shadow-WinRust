@@ -1,6 +1,6 @@
 use super::*;
 use super::volume::{seek_penalty};
-use super::walk::{Entry, JobProduct, free_name, spawn, walk};
+use super::walk::{Entry, JobProduct, free_name, link_list, spawn, walk_reporting};
 use std::{fs, path::{Path, PathBuf}, sync::{atomic::{AtomicU64, Ordering::Relaxed}}};
 use winrust_common::{t, tf};
 
@@ -14,7 +14,12 @@ pub fn zip(h: isize, from: Vec<PathBuf>, dest: PathBuf) -> bool {
     spawn(h, what, move |p| {
         let r = zip_now(&from, &dest, p).inspect_err(|_| _ = fs::remove_file(&dest));
         if p.cancelled() { return Ok(JobProduct::None); }
-        r.map(|_| JobProduct::Invalidate).map_err(Into::into)
+        match r {
+            // The archive exists but folder links were left out of it (A2-04): keep it, say so.
+            Ok(Some(warning)) => Ok(JobProduct::Warning(warning)),
+            Ok(None) => Ok(JobProduct::Invalidate),
+            Err(e) => Err(e.into()),
+        }
     })
 }
 
@@ -23,12 +28,15 @@ pub(super) fn zip_name(rel: &Path) -> String {
     rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
-pub(super) fn zip_now(from: &[PathBuf], dest: &Path, p: &Progress) -> Result<(), String> {
+/// Packs `from` into `dest`; Ok(Some(warning)) when folder links/junctions were left out of the
+/// archive (A2-04) — the archive is kept, but it is not the complete tree and must not pass as one.
+pub(super) fn zip_now(from: &[PathBuf], dest: &Path, p: &Progress) -> Result<Option<String>, String> {
     use crate::zipx::{self, Prepared, Writer};
     let mut entries = vec![];
+    let mut skipped_links = Vec::new();
     for src in from {
         let name = src.file_name().ok_or_else(|| format!("{}: no name", src.display()))?;
-        walk(src, PathBuf::from(name), &mut entries).map_err(|e| format!("{}: {e}", src.display()))?;
+        walk_reporting(src, PathBuf::from(name), &mut entries, None, &mut skipped_links).map_err(|e| format!("{}: {e}", src.display()))?;
     }
     entries.retain(|e| e.0 != dest); // packing the folder the archive is written into
     p.total_files.store(entries.iter().filter(|e| e.2.is_some()).count() as u64, Relaxed);
@@ -81,7 +89,7 @@ pub(super) fn zip_now(from: &[PathBuf], dest: &Path, p: &Progress) -> Result<(),
         p.files.fetch_add(1, Relaxed);
     }
     w.finish().map_err(|e| err(&e, dest))?;
-    Ok(())
+    Ok((!skipped_links.is_empty()).then(|| tf!("Архив создан, но ссылки на папки в него не вошли ({}):\n{}\nАрхив неполный: содержимое целей ссылок не упаковано.", "The archive was created, but {} folder link(s) were left out of it:\n{}\nThe archive is incomplete: the link targets' contents were not packed.", ja: "アーカイブを作成しましたが、{} 件のフォルダー リンクは含まれていません:\n{}\nアーカイブは不完全です。リンク先の内容は含まれていません。", pt: "O arquivo foi criado, mas {} link(s) de pasta ficaram de fora:\n{}\nO arquivo está incompleto: o conteúdo dos destinos dos links não foi incluído.", zh: "压缩包已创建，但 {} 个文件夹链接未包含在内：\n{}\n压缩包不完整：链接目标的内容未打包。", es: "El archivo se creó, pero {} vínculo(s) a carpetas quedaron fuera:\n{}\nEl archivo está incompleto: el contenido de los destinos no se incluyó.", de: "Das Archiv wurde erstellt, aber {} Ordnerverknüpfung(en) wurden ausgelassen:\n{}\nDas Archiv ist unvollständig: die Inhalte der Linkziele wurden nicht gepackt.", fr: "L’archive a été créée, mais {} lien(s) de dossier en ont été exclus :\n{}\nL’archive est incomplète : le contenu des cibles n’a pas été inclus.", tr: "Arşiv oluşturuldu, ancak {} klasör bağlantısı dışında bırakıldı:\n{}\nArşiv eksik: bağlantı hedeflerinin içeriği paketlenmedi.", tw: "壓縮檔已建立，但 {} 個資料夾連結未包含在內：\n{}\n壓縮檔不完整：連結目標的內容未打包。", uk: "Архів створено, але посилання на теки до нього не увійшли ({}):\n{}\nАрхів неповний: вміст цілей посилань не упаковано.", skipped_links.len(), link_list(&skipped_links))))
 }
 
 pub fn is_archive(p: &Path) -> bool {

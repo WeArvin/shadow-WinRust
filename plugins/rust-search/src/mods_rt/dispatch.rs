@@ -38,7 +38,13 @@ pub fn search_rows(q: &str, all: &Scripts) -> Vec<String> {
         for f in &sc.search {
             if let Ok(d) = sc.call(f, (q.to_string(),)) {
                 for (title, sub, act) in Script::rows(d) {
-                    let act = act.strip_prefix("open:").map_or(act.clone(), |u| format!("sopen:{u}"));
+                    // a row's open: is open() by another name: same permission and host check, else the
+                    // row only copies its title, like a plain string row
+                    let act = match act.strip_prefix("open:").map(str::to_string) {
+                        Some(u) if sc.perms.may_open(&u) => format!("sopen:{u}"),
+                        Some(_) => format!("copy:{title}"),
+                        None => act,
+                    };
                     let sub = if sub.is_empty() { tf!("Мод {}", "Mod {}", ja: "MOD {}", pt: "Mod {}", zh: "模组 {}", tw: "模組 {}", uk: "Мод {}", sc.name) } else { sub };
                     v.push(quick::row(&title, &sub, "\u{EA86}", &act));
                 }

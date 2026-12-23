@@ -87,7 +87,8 @@ pub fn autoupdate_enabled() -> bool {
 }
 
 /// Whether the background watcher should only notify (ask before installing) instead of silently installing updates.
-/// Defaults to `false` so existing `Auto-update` behavior stays unchanged unless the user explicitly enables notify-only.
+/// The installer seeds `AutoUpdateNotifyOnly=1` on a fresh install (notify-only is the fork default);
+/// a missing value on an older install keeps its previous silent behaviour until the user toggles it.
 pub fn notify_only_enabled() -> bool {
     crate::reg::get_dword(ARP_KEY, "AutoUpdateNotifyOnly") == Some(1)
 }

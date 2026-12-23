@@ -11,6 +11,12 @@ pub(crate) fn tm_installed() -> bool {
     reg_str(TM_KEY, "Debugger").is_some_and(|d| d.to_lowercase().contains("rtaskmgr"))
 }
 
+/// Speed-group debloat journals still on disk: those system changes are applied and must be undone
+/// before anything that could replay them is deleted (A1-06).
+pub(crate) fn speed_undo_pending() -> bool {
+    ["updaters", "defender", "ntfs", "dns", "background", "vbs"].iter().any(|g| debloat_undo_file(&format!("undo-{g}.txt")).is_file())
+}
+
 pub(crate) fn tm_dir() -> PathBuf {
     program_files().join("rtaskmgr")
 }
@@ -42,8 +48,22 @@ pub(crate) fn tm_uninstall() -> Result<(), String> {
     if exe.is_file() {
         let _ = run("taskkill", &["/f", "/im", "rtaskmgr-win32.exe"]);
         out(&exe.display().to_string(), &["--undo-speed"])?;
+    } else if speed_undo_pending() {
+        // A1-06: rtaskmgr-win32.exe is gone (antivirus) but Speed changes are still applied. Replay
+        // --undo-speed from the payload copies (debloat.exe next to it, as boost::debloat_exe expects)
+        // instead of skipping the undo and deleting tm_dir\debloat.exe, the copy needed to ever undo.
+        // On failure nothing below runs, so that copy and the undo files survive for a retry.
+        with_payload(&["Task manager.exe", "debloat.exe"], |d| out(&d.join("Task manager.exe").display().to_string(), &["--undo-speed"]).map(|_| ()))?;
+        if speed_undo_pending() {
+            return Err(t!("rtaskmgr: файлы отмены Speed остались после --undo-speed", "rtaskmgr: Speed undo files remained after --undo-speed", tw: "rtaskmgr：--undo-speed 後仍有 Speed 復原檔案殘留").into());
+        }
     }
-    let _ = fs::remove_file(tm_dir().join("debloat.exe"));
+    // only now, with the Speed undo done, may the debloat copy next to it go
+    match fs::remove_file(tm_dir().join("debloat.exe")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", tm_dir().join("debloat.exe").display())),
+    }
     let _ = fs::remove_file(start_lnk("Task manager"));
     let _ = crate::task::delete("rtaskmgr");
     // registry first: with the exe gone, taskmgr.exe would not start at all. Only our value: the key may hold
@@ -54,8 +74,16 @@ pub(crate) fn tm_uninstall() -> Result<(), String> {
         None => {}
     }
     let _ = run("reg", &["delete", TM_STATE, "/f"]);
+    if i18n::reg::exists(TM_STATE, None) {
+        return Err(tf!("не удалось удалить {TM_STATE}", "could not delete {TM_STATE}", tw: "無法刪除 {TM_STATE}"));
+    }
     let _ = run("taskkill", &["/f", "/im", "rtaskmgr-win32.exe"]);
-    let _ = fs::remove_file(tm_dir().join("rtaskmgr-win32.exe"));
+    // A1-04: an exe that stays behind is a partial removal, reported as such
+    match fs::remove_file(tm_dir().join("rtaskmgr-win32.exe")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", tm_dir().join("rtaskmgr-win32.exe").display())),
+    }
     cleaner_release(bar_dir().join("topbar.exe").is_file());
     Ok(())
 }

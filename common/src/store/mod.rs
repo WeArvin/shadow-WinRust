@@ -309,15 +309,19 @@ permissions = ["network"]
 
     #[test]
     fn project_names_cannot_escape_the_store_folder() {
-        for bad in ["", "   ", ".", "..", "../evil", "a/b", "a\\b", "C:evil", "a:b", "a\0b"] {
+        // `...` and friends: Windows normalizes all-dot and trailing-dot names to the parent folder,
+        // so accepting one would make remove_project delete the whole store (A4-18).
+        let long = "a".repeat(65);
+        for bad in ["", "   ", ".", "..", "...", "....", "app...", "app.", "app ", " app", ".hidden", "../evil", "a/b", "a\\b", "C:evil", "a:b", "a\0b", "CON", "con", "con.txt", "PRN", "aux.log", "NUL", "COM1", "com9.exe", "LPT1", "lpt9", "CON .txt", long.as_str()] {
             assert!(!safe_project_name(bad), "accepted {bad:?}");
             assert!(install_dir(bad).is_none(), "install_dir accepted {bad:?}");
             assert!(remove_project(bad).is_err(), "remove_project accepted {bad:?}");
         }
-        for good in ["Deskpet", "my app", "app_v2", "app-2.0"] {
+        for good in ["Deskpet", "my app", "app_v2", "app-2.0", "CONSOLE", "com10", "auxiliary", "app..v2"] {
             assert!(safe_project_name(good), "rejected {good:?}");
             assert!(install_dir(good).is_some());
         }
+        assert!(safe_project_name(&"a".repeat(64)), "64 chars is the manifest cap, still allowed");
     }
 
     #[test]
@@ -328,6 +332,131 @@ permissions = ["network"]
         assert_eq!(download_file_name("https://host/dir/"), "app.bin");
         let n = download_file_name("https://host/..\\..\\evil.exe");
         assert!(!n.contains('/') && !n.contains('\\'), "kept a path separator: {n:?}");
+        assert_eq!(download_file_name("https://host/app.zip?dl=1"), "app.zip");
+        for bad in ["https://host/CON", "https://host/com1.txt", "https://host/app.", "https://host/...", "https://host/a.txt:evil"] {
+            assert_eq!(download_file_name(bad), "app.bin", "kept a Windows-hostile name from {bad}");
+        }
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        !crc
+    }
+
+    /// A stored (uncompressed) zip with exactly these entries, duplicates and hostile names included:
+    /// a writer API might refuse to produce the archives extract_zip must refuse to extract.
+    fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, body) in entries {
+            let (offset, crc, n, size) = (out.len() as u32, crc32(body), name.len() as u16, body.len() as u32);
+            out.extend(0x0403_4b50u32.to_le_bytes());
+            out.extend([20u16, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+            out.extend([0u8; 4]); // time, date
+            out.extend(crc.to_le_bytes());
+            out.extend(size.to_le_bytes());
+            out.extend(size.to_le_bytes());
+            out.extend(n.to_le_bytes());
+            out.extend(0u16.to_le_bytes()); // extra len
+            out.extend(name.as_bytes());
+            out.extend(*body);
+            central.extend(0x0201_4b50u32.to_le_bytes());
+            central.extend([20u16, 20, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+            central.extend([0u8; 4]);
+            central.extend(crc.to_le_bytes());
+            central.extend(size.to_le_bytes());
+            central.extend(size.to_le_bytes());
+            central.extend(n.to_le_bytes());
+            central.extend([0u8; 8]); // extra, comment, disk, internal attrs
+            central.extend(0u32.to_le_bytes()); // external attrs
+            central.extend(offset.to_le_bytes());
+            central.extend(name.as_bytes());
+        }
+        let cd_start = out.len() as u32;
+        out.extend(&central);
+        out.extend(0x0605_4b50u32.to_le_bytes());
+        out.extend([0u8; 4]); // disk numbers
+        out.extend((entries.len() as u16).to_le_bytes());
+        out.extend((entries.len() as u16).to_le_bytes());
+        out.extend((central.len() as u32).to_le_bytes());
+        out.extend(cd_start.to_le_bytes());
+        out.extend(0u16.to_le_bytes()); // comment len
+        out
+    }
+
+    fn extract_dir(case: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("winrust-store-test-{}-{case}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn extract_zip_writes_a_normal_archive() {
+        let dir = extract_dir("good");
+        let zip = zip_of(&[("app/", b""), ("app/app.exe", b"MZ"), ("app/readme.txt", b"hi"), ("app/", b"")]);
+        extract_zip(&zip, &dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("app/app.exe")).unwrap(), b"MZ");
+        assert_eq!(std::fs::read(dir.join("app/readme.txt")).unwrap(), b"hi");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_zip_refuses_windows_hostile_entries_before_writing() {
+        // A4-20: ADS, device names, trailing dot/space, duplicates and case collisions must not
+        // overwrite each other or land somewhere Windows would reinterpret.
+        let cases: Vec<Vec<(&str, &[u8])>> = vec![
+            vec![("../evil.txt", b"x")],
+            vec![("/abs.txt", b"x")],
+            vec![("a.txt:evil", b"x")],
+            vec![("CON", b"x")],
+            vec![("dir/aux.txt", b"x")],
+            vec![("file.txt ", b"x")],
+            vec![("file.txt.", b"x")],
+            vec![("dir /file.txt", b"x")],
+            vec![("a.txt", b"1"), ("a.txt", b"2")],
+            vec![("App.exe", b"1"), ("app.exe", b"2")],
+            vec![("a", b"1"), ("a/b.txt", b"2")],
+            vec![("a/b.txt", b"1"), ("a", b"2")],
+            vec![("a/", b""), ("a", b"2")],
+            vec![("ok.txt", b"1"), ("CON", b"2")], // nothing at all may be written
+        ];
+        for (i, entries) in cases.iter().enumerate() {
+            let dir = extract_dir(&format!("bad{i}"));
+            assert!(extract_zip(&zip_of(entries), &dir).is_err(), "accepted {entries:?}");
+            assert!(!dir.join("ok.txt").exists(), "wrote before validating {entries:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn extract_zip_refuses_to_overwrite_or_write_through_a_junction() {
+        let dir = extract_dir("existing");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"old").unwrap();
+        assert!(extract_zip(&zip_of(&[("a.txt", b"new")]), &dir).is_err());
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&dir);
+        #[cfg(windows)]
+        {
+            // a junction planted in the target tree must not redirect extraction outside it
+            let outside = extract_dir("outside");
+            let dir = extract_dir("junction");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(dir.join("link")).arg(&outside).output().is_ok_and(|o| o.status.success());
+            if made {
+                assert!(extract_zip(&zip_of(&[("link/evil.txt", b"x")]), &dir).is_err());
+                assert!(!outside.join("evil.txt").exists(), "wrote through the junction");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&outside);
+        }
     }
 
     #[test]

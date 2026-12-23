@@ -102,10 +102,12 @@ pub(crate) fn tool_install(exe: &str, dir: &Path, lnk: Option<&str>) -> Result<(
 
 /// Ends the tool and deletes its folder (one of our own, nothing else lives there). Whatever is still held after the retries
 /// is reported instead of left behind silently (#422).
-pub(crate) fn tool_remove(exe: &str, dir: &Path, lnk: Option<&str>) {
+pub(crate) fn tool_remove(exe: &str, dir: &Path, lnk: Option<&str>) -> Result<(), String> {
     if let Some(n) = lnk {
         let _ = fs::remove_file(start_lnk(n));
     }
     i18n::proc::kill_exe(&dir.join(exe));
-    soft(&dir.display().to_string(), retry(|| fs::remove_dir_all(dir)));
+    // A1-04: a folder that stays behind is a partial removal, not a warning under a success message:
+    // the caller reports the error and updater_sync keeps the recovery state for a retry.
+    retry(|| fs::remove_dir_all(dir)).map_err(|e| format!("{}: {e}", dir.display()))
 }

@@ -20,7 +20,7 @@ pub(crate) fn st_install() -> Result<(), String> {
 pub(crate) fn st_uninstall() -> Result<(), String> {
     i18n::proc::kill_exe(&st_dir().join("rs-wallpaper.exe"));
     let _ = run("reg", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "WinRustWallpaper", "/f"]);
-    tool_remove("rust-settings.exe", &st_dir(), Some("WinRust Settings")); // also ends the night-light helper (same exe)
+    let removed = tool_remove("rust-settings.exe", &st_dir(), Some("WinRust Settings")); // also ends the night-light helper (same exe)
     // what the night-light switch left for the user: its autostart value and its setting
     let _ = run("reg", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "WinRustNightLight", "/f"]);
     let _ = run("reg", &["delete", r"HKCU\Software\WinRust\NightLight", "/f"]);
@@ -31,7 +31,7 @@ pub(crate) fn st_uninstall() -> Result<(), String> {
             let _ = run("reg", &["delete", blocked, "/v", id, "/f"]);
         }
     }
-    Ok(())
+    removed
 }
 
 pub(crate) fn ks_install() -> Result<(), String> {
@@ -39,8 +39,7 @@ pub(crate) fn ks_install() -> Result<(), String> {
 }
 
 pub(crate) fn ks_uninstall() -> Result<(), String> {
-    tool_remove("rust-shortcuts.exe", &ks_dir(), Some("WinRust Shortcuts"));
-    Ok(())
+    tool_remove("rust-shortcuts.exe", &ks_dir(), Some("WinRust Shortcuts"))
 }
 
 /// rust-explorer as a plain file manager next to the Windows taskbar (#196): nothing replaced, no topbar needed.
@@ -63,8 +62,7 @@ pub(crate) fn files_install() -> Result<(), String> {
 }
 
 pub(crate) fn files_uninstall() -> Result<(), String> {
-    tool_remove(FILES_EXE, &files_dir(), Some("WinRust Explorer"));
-    Ok(())
+    tool_remove(FILES_EXE, &files_dir(), Some("WinRust Explorer"))
 }
 
 /// Also moves an old install out of the real WizTree's folder: the shortcut then points at the new place.
@@ -75,9 +73,9 @@ pub(crate) fn wz_install() -> Result<(), String> {
 }
 
 pub(crate) fn wz_uninstall() -> Result<(), String> {
-    tool_remove("wiztree.exe", &wz_dir(), Some("WinRust Disk"));
+    let r = tool_remove("wiztree.exe", &wz_dir(), Some("WinRust Disk"));
     wz_drop_old();
-    Ok(())
+    r
 }
 
 /// "Open with" entry and a Default apps entry; the default itself stays the user's choice (Windows does not allow setting it from code).
@@ -110,8 +108,13 @@ pub(crate) fn pv_uninstall() -> Result<(), String> {
     let _ = run("reg", &["delete", r"HKLM\SOFTWARE\RegisteredApplications", "/v", PV_APP, "/f"]);
     let _ = run("reg", &["delete", &format!(r"HKLM\SOFTWARE\Classes\{PV_PROG}"), "/f"]);
     let _ = run("reg", &["delete", r"HKLM\SOFTWARE\WinRust\PhotoView", "/f"]);
-    tool_remove("photoview.exe", &pv_dir(), Some("Photo viewer"));
-    Ok(())
+    // A1-04: a ProgID/registration that survives points at the deleted exe; that is a partial removal.
+    for key in [format!(r"HKLM\SOFTWARE\Classes\{PV_PROG}"), r"HKLM\SOFTWARE\WinRust\PhotoView".into()] {
+        if i18n::reg::exists(&key, None) {
+            return Err(tf!("не удалось удалить {key}", "could not delete {key}", tw: "無法刪除 {key}"));
+        }
+    }
+    tool_remove("photoview.exe", &pv_dir(), Some("Photo viewer"))
 }
 
 /// Installing = applying: debloat.exe --apply writes an undo file first, uninstalling plays it back.
@@ -120,13 +123,26 @@ pub(crate) fn db_install() -> Result<(), String> {
     out(&db_dir().join("debloat.exe").display().to_string(), &["--apply"]).map(|_| ())
 }
 
+/// The debloat undo journals in ProgramData: `undo.txt` is the debloat plugin's own, the rest are the
+/// task manager Speed groups. Their presence means system changes are still applied (A1-06).
+pub(crate) fn debloat_undo_file(name: &str) -> PathBuf {
+    program_data().join("winrust-debloat").join(name)
+}
+
 pub(crate) fn db_uninstall() -> Result<(), String> {
     let exe = db_dir().join("debloat.exe");
     if exe.is_file() {
         out(&exe.display().to_string(), &["--undo"])?; // on failure the exe and the undo file stay, so it can be repeated
+    } else if debloat_undo_file("undo.txt").is_file() {
+        // A1-06: an antivirus took debloat.exe but its changes are still applied. Replay the undo with
+        // the payload copy instead of reporting success and deleting the folder; on failure nothing
+        // is removed, so the undo file and a retry path survive.
+        with_payload(&["debloat.exe"], |d| out(&d.join("debloat.exe").display().to_string(), &["--undo"]).map(|_| ()))?;
+        if debloat_undo_file("undo.txt").is_file() {
+            return Err(t!("debloat: файл отмены остался после --undo", "debloat: the undo file remained after --undo", tw: "debloat：--undo 後復原檔案仍殘留").into());
+        }
     }
-    tool_remove("debloat.exe", &db_dir(), None);
-    Ok(())
+    tool_remove("debloat.exe", &db_dir(), None)
 }
 
 /// Installing = removing: purge.exe --apply deletes the bundled apps and telemetry tasks FOR GOOD. Uninstalling only deletes
@@ -143,6 +159,5 @@ pub(crate) fn pu_install() -> Result<(), String> {
 }
 
 pub(crate) fn pu_uninstall() -> Result<(), String> {
-    tool_remove("purge.exe", &pu_dir(), None);
-    Ok(())
+    tool_remove("purge.exe", &pu_dir(), None)
 }

@@ -10,6 +10,7 @@ use crate::undo::UndoAction;
 
 pub(super) static SEEK_CACHE: [AtomicU8; 26] = [const { AtomicU8::new(0) }; 26]; // 0 unknown, 1 SSD, 2 spinning HDD
 static DEVICE_CACHE: [AtomicU32; 26] = [const { AtomicU32::new(u32::MAX) }; 26]; // physical disk number per drive letter
+static MTIME_CACHE: [AtomicU8; 26] = [const { AtomicU8::new(0) }; 26]; // 0 unknown, 1 exact times, 2 FAT (2 s), 3 exFAT (10 ms)
 
 /// Opens `\\.\X:` for a device query (no read/write access needed).
 fn open_volume(slot: usize) -> Option<windows_sys::Win32::Foundation::HANDLE> {
@@ -42,6 +43,38 @@ pub(crate) fn clear_seek_cache() {
     }
     for c in &DEVICE_CACHE {
         c.store(u32::MAX, Relaxed);
+    }
+    for c in &MTIME_CACHE {
+        c.store(0, Relaxed);
+    }
+}
+
+/// How far a copy's modification time may sit from its source's purely because the destination
+/// filesystem rounds times: FAT keeps 2 s steps, exFAT 10 ms, everything else (NTFS, ReFS, an
+/// unknown or network volume) is expected to keep the time CopyFileExW set, exactly. A move may
+/// only delete its source when the times agree within this (and the contents match, A2-02).
+pub(super) fn mtime_tolerance(p: &Path) -> std::time::Duration {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+    let Some(slot) = drive_slot(p) else { return std::time::Duration::ZERO };
+    let code = match MTIME_CACHE[slot].load(Relaxed) {
+        0 => {
+            let root: Vec<u16> = format!("{}:\\", (b'A' + slot as u8) as char).encode_utf16().chain([0]).collect();
+            let mut fs_name = [0u16; 16];
+            let ok = unsafe {
+                let null = std::ptr::null_mut();
+                GetVolumeInformationW(root.as_ptr(), null, 0, null as _, null as _, null as _, fs_name.as_mut_ptr(), fs_name.len() as u32)
+            };
+            let name = String::from_utf16_lossy(&fs_name);
+            let code = if ok == 0 { 1 } else if name.starts_with("FAT") { 2 } else if name.starts_with("exFAT") { 3 } else { 1 };
+            MTIME_CACHE[slot].store(code, Relaxed);
+            code
+        }
+        code => code,
+    };
+    match code {
+        2 => std::time::Duration::from_secs(2),
+        3 => std::time::Duration::from_millis(10),
+        _ => std::time::Duration::ZERO,
     }
 }
 
@@ -194,6 +227,9 @@ pub fn copy(h: isize, from: Vec<PathBuf>, to: PathBuf, cut: Option<u32>) -> bool
     let what = if then_delete { t!("Перемещение", "Moving", ja: "移動中", pt: "Movendo", zh: "正在移动", es: "Moviendo", de: "Verschieben", fr: "Déplacement", tr: "Taşınıyor", tw: "正在移動", uk: "Переміщення") } else { t!("Копирование", "Copying", ja: "コピー中", pt: "Copiando", zh: "正在复制", es: "Copiando", de: "Kopieren", fr: "Copie", tr: "Kopyalanıyor", tw: "正在複製", uk: "Копіювання") }.to_string();
     spawn(h, what, move |p| {
         let pairs = match copy_now(&from, &to, then_delete, p).map_err(|(message, invalidate_undo)| JobError { message, invalidate_undo })? {
+            // Folder links were left out (A2-04): undoable as a copy, warning shown, and a cut is
+            // not cleared, because the source was not deleted.
+            Copied::DoneSkipping(pairs, warning) => return Ok(JobProduct::Partial(UndoAction::Copy(pairs), warning)),
             Copied::Done(pairs) => pairs,
             Copied::Cancelled => return Ok(JobProduct::Invalidate), // the destination was rolled back, the list just refreshes
             Copied::PartiallyMoved(moved) => return Ok(JobProduct::Undo(UndoAction::Move(moved))), // the items already moved stay undoable

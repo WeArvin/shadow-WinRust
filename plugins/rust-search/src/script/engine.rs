@@ -5,7 +5,7 @@ fn secs(x: &Dynamic) -> Option<f64> {
     x.as_int().map(|i| i as f64).or_else(|_| x.as_float()).ok()
 }
 
-pub(super) fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Arc<Mutex<Reg>>>) -> Engine {
+pub(super) fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Arc<Mutex<Reg>>>, pace: Arc<Pace>) -> Engine {
     let mut e = Engine::new();
     e.set_max_operations(2_000_000);
     e.set_max_call_levels(48);
@@ -28,19 +28,28 @@ pub(super) fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Ar
         e.register_get(n, move |x: &mut f64| *x * m as f64);
     }
 
-    // always allowed
-    let h = host.clone();
-    e.register_fn("open", move |t: &str| -> bool {
-        let ok = may_open(t);
+    // opening needs its permission declared; a refused target or host returns false, as documented
+    let (h, pp, pc) = (host.clone(), p.clone(), pace.clone());
+    e.register_fn("open", move |t: &str| -> Res<bool> {
+        need(pp.open || !pp.open_hosts.is_empty(), "open")?;
+        let ok = pp.may_open(t) && pc.allow_open();
         if ok {
             h.open(t);
         }
-        ok
+        Ok(ok)
     });
-    let h = host.clone();
-    e.register_fn("say", move |text: &str| h.say("WinRust", text));
-    let h = host.clone();
-    e.register_fn("say", move |title: &str, text: &str| h.say(title, text));
+    let (h, pc) = (host.clone(), pace.clone());
+    e.register_fn("say", move |text: &str| {
+        if pc.allow_say() {
+            h.say("WinRust", text);
+        }
+    });
+    let (h, pc) = (host.clone(), pace);
+    e.register_fn("say", move |title: &str, text: &str| {
+        if pc.allow_say() {
+            h.say(title, text);
+        }
+    });
     let h = host.clone();
     e.register_fn("now", move || h.now());
     let h = host.clone();
@@ -175,25 +184,24 @@ pub(super) fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Ar
     // the blocks register only while loading; called later from a block they do nothing
     let p2 = p.clone();
     let reg2 = reg.clone();
-    let add = move |f: &dyn Fn(&mut Reg)| {
-        if let Some(r) = &reg2 {
-            f(&mut r.lock().unwrap());
+    let add = move |f: &dyn Fn(&mut Reg) -> Res<()>| -> Res<()> {
+        match &reg2 {
+            Some(r) => f(&mut r.lock().unwrap()),
+            None => Ok(()), // called later from a block: registrations are closed
         }
     };
     let add = Arc::new(add);
     let a = add.clone();
     e.register_fn("hotkey", move |combo: &str, f: FnPtr| -> Res<()> {
         winrust_common::mods::combo(combo).ok_or_else(|| -> Box<EvalAltResult> { tf!("hotkey: не понимаю сочетание «{combo}» (пример: \"Win+Shift+D\")", "hotkey: cannot read the combo \"{combo}\" (example: \"Win+Shift+D\")", ja: "hotkey: 組み合わせ「{combo}」を解釈できません (例: \"Win+Shift+D\")", pt: "hotkey: não entendi a combinação \"{combo}\" (exemplo: \"Win+Shift+D\")", zh: "hotkey：无法识别组合键“{combo}”（例如 \"Win+Shift+D\"）", es: "hotkey: no se puede leer la combinación \"{combo}\" (ejemplo: \"Win+Shift+D\")", de: "hotkey: Die Tastenkombination „{combo}“ ist nicht lesbar (Beispiel: „Win+Shift+D“)", fr: "hotkey : impossible de lire la combinaison « {combo} » (exemple : « Win+Shift+D »)", tr: "hotkey: \"{combo}\" kısayolu okunamadı (örnek: \"Win+Shift+D\")", tw: "hotkey：無法辨識快速鍵組合「{combo}」（範例：\"Win+Shift+D\"）", uk: "hotkey: не розумію сполучення «{combo}» (приклад: \"Win+Shift+D\")").into() })?;
-        a(&|r| r.hotkeys.push((combo.to_string(), f.clone())));
-        Ok(())
+        a(&|r| Reg::capped(&mut r.hotkeys, (combo.to_string(), f.clone()), 64, "hotkey"))
     });
     let a = add.clone();
-    e.register_fn("command", move |name: &str, f: FnPtr| a(&|r| r.commands.push((name.to_string(), f.clone()))));
+    e.register_fn("command", move |name: &str, f: FnPtr| a(&|r| Reg::capped(&mut r.commands, (name.to_string(), f.clone()), 128, "command")));
     let a = add.clone();
     e.register_fn("every", move |s: Dynamic, f: FnPtr| -> Res<()> {
         let s = secs(&s).filter(|s| *s >= 1.0).ok_or_else(|| -> Box<EvalAltResult> { t!("every: интервал не меньше 1 секунды (пример: every 5.min { ... })", "every: the interval is at least 1 second (example: every 5.min { ... })", ja: "every: 間隔は 1 秒以上です (例: every 5.min { ... })", pt: "every: o intervalo é de pelo menos 1 segundo (exemplo: every 5.min { ... })", zh: "every：间隔至少 1 秒（例如 every 5.min { ... }）", es: "every: el intervalo es de al menos 1 segundo (ejemplo: every 5.min { ... })", de: "every: Das Intervall beträgt mindestens 1 Sekunde (Beispiel: every 5.min { ... })", fr: "every : l’intervalle doit être d’au moins 1 seconde (exemple : every 5.min { ... })", tr: "every: aralık en az 1 saniye olmalı (örnek: every 5.min { ... })", tw: "every：間隔至少需 1 秒（範例：every 5.min { ... }）", uk: "every: інтервал не менше 1 секунди (приклад: every 5.min { ... })").into() })?;
-        a(&|r| r.every.push((s, f.clone())));
-        Ok(())
+        a(&|r| Reg::capped(&mut r.every, (s, f.clone()), 64, "every"))
     });
     let a = add.clone();
     e.register_fn("at", move |hm: &str, f: FnPtr| -> Res<()> {
@@ -201,8 +209,7 @@ pub(super) fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Ar
         if !ok {
             return Err(tf!("at: время в виде \"ЧЧ:ММ\", а не «{hm}»", "at: the time is \"HH:MM\", not \"{hm}\"", ja: "at: 時刻は「{hm}」ではなく \"HH:MM\" 形式です", pt: "at: a hora é \"HH:MM\", não \"{hm}\"", zh: "at：时间格式是 \"HH:MM\"，不是“{hm}”", es: "at: la hora va como \"HH:MM\", no \"{hm}\"", de: "at: Die Zeit hat das Format „HH:MM“, nicht „{hm}“", fr: "at : l’heure doit être au format « HH :MM », et non « {hm} »", tr: "at: saat \"HH:MM\" biçiminde olmalı; \"{hm}\" değil", tw: "at：時間格式為 \"HH:MM\"，而非「{hm}」", uk: "at: час у форматі \"ГГ:ХХ\", а не «{hm}»").into());
         }
-        a(&|r| r.at.push((hm.to_string(), f.clone())));
-        Ok(())
+        a(&|r| Reg::capped(&mut r.at, (hm.to_string(), f.clone()), 64, "at"))
     });
     let (a, pp) = (add.clone(), p2.clone());
     e.register_fn("on", move |ev: &str, f: FnPtr| -> Res<()> {
@@ -211,25 +218,22 @@ pub(super) fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Ar
             return Err(tf!("on: неизвестное событие «{ev}» (есть: {})", "on: unknown event \"{ev}\" (there are: {})", ja: "on: 不明なイベント「{ev}」(使えるもの: {})", pt: "on: evento desconhecido \"{ev}\" (existem: {})", zh: "on：未知事件“{ev}”（可用：{}）", es: "on: evento desconocido \"{ev}\" (existen: {})", de: "on: unbekanntes Ereignis „{ev}“ (verfügbar: {})", fr: "on : événement « {ev} » inconnu (événements disponibles : {})", tr: "on: \"{ev}\" olayı bilinmiyor (mevcutlar: {})", tw: "on：未知事件「{ev}」（可用事件：{}）", uk: "on: невідома подія «{ev}» (доступні: {})", names.join(", ")).into());
         };
         need(match *perm { "windows" => pp.windows, "system" => pp.system, _ => pp.clipboard }, perm)?;
-        a(&|r| r.on.push((ev.to_string(), f.clone())));
-        Ok(())
+        a(&|r| Reg::capped(&mut r.on, (ev.to_string(), f.clone()), 64, "on"))
     });
     let a = add.clone();
     e.register_fn("widget", move |name: &str, s: Dynamic, f: FnPtr| -> Res<()> {
         let s = secs(&s).filter(|s| *s >= 1.0).unwrap_or(5.0);
-        a(&|r| r.widgets.push((name.to_string(), s, f.clone())));
-        Ok(())
+        a(&|r| Reg::capped(&mut r.widgets, (name.to_string(), s, f.clone()), 32, "widget"))
     });
     let a = add.clone();
-    e.register_fn("search", move |f: FnPtr| a(&|r| r.search.push(f.clone())));
+    e.register_fn("search", move |f: FnPtr| a(&|r| Reg::capped(&mut r.search, f.clone(), 8, "search")));
     let (a, pp) = (add.clone(), p2.clone());
     e.register_fn("expand", move |trigger: &str, f: FnPtr| -> Res<()> {
         need(pp.keyboard, "keyboard")?;
         if trigger.chars().count() < 2 {
             return Err(t!("expand: сокращение не короче 2 символов", "expand: the trigger is at least 2 characters", ja: "expand: 短縮形は 2 文字以上です", pt: "expand: o gatilho tem pelo menos 2 caracteres", zh: "expand：触发词至少 2 个字符", es: "expand: el disparador tiene al menos 2 caracteres", de: "expand: Das Kürzel hat mindestens 2 Zeichen", fr: "expand : le déclencheur doit comporter au moins 2 caractères", tr: "expand: tetikleyici en az 2 karakter olmalı", tw: "expand：觸發詞至少需 2 個字元", uk: "expand: скорочення має містити щонайменше 2 символи").into());
         }
-        a(&|r| r.expand.push((trigger.to_string(), f.clone())));
-        Ok(())
+        a(&|r| Reg::capped(&mut r.expand, (trigger.to_string(), f.clone()), 256, "expand"))
     });
     e
 }

@@ -10,7 +10,7 @@ const MAX: usize = 64;
 #[derive(Clone)]
 pub(super) enum UndoAction {
     Rename { from: PathBuf, to: PathBuf }, // undo: to -> from; redo: from -> to
-    Recycle(Vec<recycle::Item>), // undo: put the $R files back; redo: delete the originals again
+    Recycle(Vec<recycle::Item>), // undo: put the $R files back (orig becomes where each landed); redo: delete those again
     Created { path: PathBuf, dir: bool }, // undo: remove; redo: create the same kind again
     Move(Vec<(PathBuf, PathBuf)>), // (original, now): undo moves back; redo moves forward
     Copy(Vec<(PathBuf, PathBuf)>), // (source, destination): undo deletes destinations; redo copies again

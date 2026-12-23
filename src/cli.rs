@@ -50,7 +50,8 @@ fn install_preview(args: Result<Vec<&str>, ()>) -> i32 {
 // ---------- command line ----------
 //
 //   plugin-launcher list
-//   plugin-launcher install <plugin>... --yes   (several names, or `all` for the defaults; without --yes it only prints warnings)
+//   plugin-launcher install <plugin>... --yes   (several names, or `all` for the defaults; without --yes it only prints warnings;
+//                                                purge/debloat additionally need --confirm-cleanup)
 //   plugin-launcher uninstall <plugin>
 //   plugin-launcher rollback --yes
 //   plugin-launcher try [minutes]           (the bar for a while from a temporary folder, then everything as it was)
@@ -86,6 +87,8 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         let _ = writeln!(out, "{s}");
     };
     let yes = args.iter().any(|a| a == "--yes");
+    // purge/debloat need this on top of --yes: an explicit, separate confirmation (never implied)
+    let confirm_cleanup = args.iter().any(|a| a == "--confirm-cleanup");
     // `--lang zh` (or `--lang=zh`) also switches the interface language, so one elevated command installs and enables
     // it: the components restarted below read lang.txt and start in it.
     let lang_arg = args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix("--lang=") {
@@ -98,7 +101,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
     for a in args {
         if skip {
             skip = false;
-        } else if a == "--yes" || a.starts_with("--lang=") {
+        } else if a == "--yes" || a == "--confirm-cleanup" || a.starts_with("--lang=") {
             continue;
         } else if a == "--lang" {
             skip = true;
@@ -124,15 +127,26 @@ pub(crate) fn cli(args: &[String]) -> i32 {
                 Ok(indices) => indices,
                 Err(name) => return { say(&unknown_plugin(name)); 2 },
             };
-            if !yes {
+            if !yes || (idx.iter().any(|&i| cleanup_needs_confirm(PLUGINS[i].name)) && !confirm_cleanup) {
                 for &i in &idx {
                     say(&format!("{}: {}", PLUGINS[i].name, PLUGINS[i].warn.get()));
                 }
+                if yes {
+                    return { say(t!("Ничего не изменено. purge/debloat требуют отдельного подтверждения: повторите с --confirm-cleanup.", "Nothing changed. purge/debloat need a separate explicit confirmation: repeat with --confirm-cleanup.", tw: "沒有任何變更。purge/debloat 需要另外明確確認：請加上 --confirm-cleanup 重新執行。")); 2 };
+                }
                 return { say(t!("Ничего не изменено. Повторите с --yes, чтобы установить.", "Nothing changed. Repeat with --yes to install.", ja: "何も変更していません。--yes を付けてやり直してください。", pt: "Nada foi alterado. Repita com --yes para instalar.", zh: "没有任何更改。请加上 --yes 重新执行以安装。", es: "No se cambió nada. Repite con --yes para instalar.", de: "Nichts geändert. Zum Installieren mit --yes wiederholen.", fr: "Aucune modification. Relancez avec --yes pour installer.", tr: "Hiçbirşey değişikliğe uğramadı Lütfen indirmeyi --yes yazarak tekrar deneyin.", tw: "沒有任何變更。請加上 --yes 重新執行以安裝。", uk: "Нічого не змінено. Повторіть із --yes, щоб встановити.")); 2 };
             }
-            // one that fails or is already there does not stop the rest
+            // one that fails or is already there does not stop independent rest; a dependent step is
+            // skipped after its prerequisite failed (A1-01, selection::blocked_by)
             let mut failed = false;
+            let mut failed_steps: Vec<(&str, bool)> = Vec::new();
             for i in idx {
+                if let Some(dep) = blocked_by(PLUGINS[i].name, true, &failed_steps) {
+                    failed = true;
+                    failed_steps.push((PLUGINS[i].name, true));
+                    say(&tf!("ошибка: {0}: пропущено, установка {1} не удалась", "error: {0}: skipped, installing {1} failed", tw: "錯誤：{0}：已略過，安裝 {1} 失敗", PLUGINS[i].name, dep));
+                    continue;
+                }
                 if (PLUGINS[i].installed)() {
                     say(&tf!("{} уже установлен", "{} is already installed", ja: "{} はインストール済みです", pt: "{} já está instalado", zh: "{} 已经安装", es: "{} ya está instalado", de: "{} ist bereits installiert", fr: "{} est déjà installé", tr: "{} zaten inik aslanım", tw: "{} 已經安裝", uk: "{} уже встановлено", PLUGINS[i].name));
                     continue;
@@ -141,6 +155,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
                     Ok(m) => say(&m),
                     Err(e) => {
                         failed = true;
+                        failed_steps.push((PLUGINS[i].name, true));
                         say(&tf!("ошибка: {0}: {1}", "error: {0}: {1}", ja: "エラー: {0}: {1}", pt: "erro: {0}: {1}", zh: "错误：{0}：{1}", de: "Fehler: {0}: {1}", fr: "erreur : {0} : {1}", tr: "hata: {0}: {1}", tw: "錯誤：{0}：{1}", uk: "помилка: {0}: {1}", PLUGINS[i].name, e));
                     }
                 }
@@ -150,11 +165,19 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         // every installed bulk plugin in table order (one UAC prompt for all); extras like purge/debloat are skipped
         ["update", "all"] => {
             let mut failed = false;
+            let mut failed_steps: Vec<(&str, bool)> = Vec::new();
             for i in updatable_all((0..PLUGINS.len()).map(|i| (i, PLUGINS[i].actions.is_some(), PLUGINS[i].bulk, (PLUGINS[i].installed)()))) {
+                if let Some(dep) = blocked_by(PLUGINS[i].name, true, &failed_steps) {
+                    failed = true;
+                    failed_steps.push((PLUGINS[i].name, true));
+                    say(&tf!("ошибка: {0}: пропущено, обновление {1} не удалось", "error: {0}: skipped, updating {1} failed", tw: "錯誤：{0}：已略過，更新 {1} 失敗", PLUGINS[i].name, dep));
+                    continue;
+                }
                 match install_plugin(i) {
                     Ok(m) => say(&m),
                     Err(e) => {
                         failed = true;
+                        failed_steps.push((PLUGINS[i].name, true));
                         say(&tf!("ошибка: {0}: {1}", "error: {0}: {1}", ja: "エラー: {0}: {1}", pt: "erro: {0}: {1}", zh: "错误：{0}：{1}", de: "Fehler: {0}: {1}", fr: "erreur : {0} : {1}", tr: "hata: {0}: {1}", tw: "錯誤：{0}：{1}", uk: "помилка: {0}: {1}", PLUGINS[i].name, e));
                     }
                 }
@@ -185,6 +208,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         ["autoupdate", "restart", "all"] => updater_ui::restart_all_stale().map(|n| format!("restarted {n}")),
         ["autoupdate", "restart", id] => updater_ui::restart_component(id).map(|()| format!("restarted {id}")),
         ["autoupdate", "watch"] => autoupdate_watch(),
+        ["autoupdate", "watch", "--handoff"] => autoupdate_watch_handoff(),
         ["autoupdate", "notify", "on"] => set_notify_only(true),
         ["autoupdate", "notify", "off"] => set_notify_only(false),
         #[cfg(debug_assertions)]

@@ -133,6 +133,12 @@ pub(crate) fn checkpoint() -> Result<(), String> {
 pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
     let p = &PLUGINS[i];
     let (inst, uninst) = p.actions.ok_or(t!("установка недоступна", "installation is not available", ja: "インストールは利用できません", pt: "a instalação não está disponível", zh: "安装不可用", es: "la instalación no está disponible", de: "Installation nicht verfügbar", fr: "l’installation n’est pas disponible", tr: "yükleme maalesef mevcut değil", tw: "安裝功能無法使用", uk: "установлення недоступне"))?;
+    // A1-01, symmetric dependency: rust-explorer is never installed without a working topbar, and
+    // topbar is never removed under a live rust-explorer (uninstall_plugin below). Checked here so
+    // the window, the CLI and rollback all get the same refusal.
+    if p.name == RUST_EXPLORER {
+        topbar_ready()?;
+    }
     init().inspect_err(|e| log(&tf!("{}: ОШИБКА {e}", "{}: ERROR {e}", ja: "{}: エラー {e}", pt: "{}: ERRO {e}", zh: "{}：错误 {e}", de: "{}: FEHLER {e}", fr: "{} : ERREUR {e}", tr: "{}: HATA {e}", tw: "{}：錯誤 {e}", uk: "{}: ПОМИЛКА {e}", p.name)))?; // before anything is written: no user, no install
     let was = (p.installed)(); // already installed = an update: a failure must not remove the working copy
     WARN.lock().unwrap().clear();
@@ -147,6 +153,7 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
             return Err(e);
         }
         let rollback = match uninst() {
+            Ok(()) if leftovers(p.name) => tf!("ошибка автоматического отката: часть осталась", "automatic rollback failed: part of it remained", tw: "自動回復失敗：仍有部分殘留"),
             Ok(()) => t!("автоматический откат завершён", "automatic rollback completed", ja: "自動ロールバックが完了しました", pt: "reversão automática concluída", zh: "自动回滚已完成", es: "reversión automática completada", de: "automatisches Zurücksetzen abgeschlossen", fr: "la restauration automatique est terminée", tr: "otomatik geri yüklersin diye halletik", tw: "自動復原已完成", uk: "автоматичний відкат завершено").to_string(),
             Err(u) => tf!("ошибка автоматического отката: {u}", "automatic rollback failed: {u}", ja: "自動ロールバックに失敗しました: {u}", pt: "a reversão automática falhou: {u}", zh: "自动回滚失败：{u}", es: "falló la reversión automática: {u}", de: "automatisches Zurücksetzen fehlgeschlagen: {u}", fr: "échec de la restauration automatique : {u}", tr: "otomatik yüklersin diye yapacaktık hata aldık: {u}", tw: "自動復原失敗：{u}", uk: "помилка автоматичного відкату: {u}"),
         };
@@ -163,9 +170,19 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
 pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
     let p = &PLUGINS[i];
     let (_, uninst) = p.actions.ok_or(t!("удаление недоступно", "uninstall is not available", ja: "アンインストールは利用できません", pt: "a desinstalação não está disponível", zh: "卸载不可用", es: "la desinstalación no está disponible", de: "Deinstallation nicht verfügbar", fr: "la désinstallation n’est pas disponible", tr: "gerikaldırma'n mümkün değil", tw: "解除安裝功能無法使用", uk: "видалення недоступне"))?;
+    if p.name == "topbar" && rx_installed() {
+        return Err(t!("сначала удалите rust-explorer: без topbar сессия останется без панели и без оболочки", "remove rust-explorer first: without topbar the session is left with no bar and no shell", tw: "請先移除 rust-explorer：沒有 topbar，工作階段將沒有工作列也沒有殼層").into());
+    }
     WARN.lock().unwrap().clear();
     init_soft();
     uninst().inspect_err(|e| log(&tf!("{}: ОШИБКА удаления {e}", "{}: uninstall ERROR {e}", ja: "{}: アンインストール エラー {e}", pt: "{}: ERRO ao desinstalar {e}", zh: "{}：卸载错误 {e}", es: "{}: ERROR al desinstalar {e}", de: "{}: FEHLER bei der Deinstallation {e}", fr: "{} : ERREUR de désinstallation {e}", tr: "{}: kaldırma HATASI {e}", tw: "{}：解除安裝錯誤 {e}", uk: "{}: ПОМИЛКА видалення {e}", p.name)))?;
+    // A1-04: success is only reported (and updater_sync only tears down the update task, ARP entry and
+    // journal folder) when nothing of the plugin is left; a partial removal keeps the retry path alive.
+    if leftovers(p.name) {
+        let e = tf!("{}: удаление неполное, часть осталась; повторите удаление", "{}: removal is incomplete, part of it remained; repeat the uninstall", tw: "{}：移除不完整，仍有部分殘留；請重複解除安裝", p.name);
+        log(&format!("{}: {e}", p.name));
+        return Err(e);
+    }
     updater_sync();
     let w = WARN.lock().unwrap().clone();
     log(&format!("{}: {} {}", p.name, t!("удалён", "removed", ja: "削除済み", pt: "removido", zh: "已移除", es: "quitado", de: "entfernt", fr: "supprimé", tr: "kaldırıldı", tw: "已移除", uk: "видалено"), w.join(" | ")));
@@ -174,29 +191,60 @@ pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
 }
 
 /// Something of the plugin is still there although its main exe is gone (an antivirus took it): it must stay removable.
+/// A1-04: every plugin is covered — journal, undo files, IFEO/state keys, scheduled tasks, folder — so rollback
+/// retries it and a partial removal is never mistaken for a finished one. Shared files are not counted (rs-du.exe
+/// in tm_dir belongs to topbar too; Speed undo files belong to rtaskmgr, not to the debloat plugin).
 pub(crate) fn leftovers(name: &str) -> bool {
-    let dir = match name {
-        // its uninstall replays the journal; a folder alone proves nothing
-        "rust-search" => return program_files().join(r"WinRust\journal\rust-search.txt").is_file(),
-        "topbar" => bar_dir(),
-        "wiztree" => wz_dir(),
-        "photoview" => pv_dir(),
-        "rust-settings" => st_dir(),
-        "rust-shortcuts" => ks_dir(),
-        "rust-explorer-app" => files_dir(),
-        "wintools" => wt_dir(), // Notepad and the rest are still redirected to the exe that is gone
-        "purge" => pu_dir(),
-        _ => return false,
-    };
-    dir.is_dir()
+    match name {
+        "rust-search" => program_files().join(r"WinRust\journal\rust-search.txt").is_file()
+            || prog_dir().is_dir() || crate::task::any_prefix("rs-search") || i18n::reg::exists(STATE, None),
+        "rtaskmgr-win32" => tm_dir().join("rtaskmgr-win32.exe").is_file() || tm_dir().join("debloat.exe").is_file()
+            || i18n::reg::exists(TM_STATE, None) || tm_installed() || speed_undo_pending(),
+        "topbar" => bar_dir().is_dir(),
+        "rust-explorer" => rx_dir().is_dir() || i18n::reg::exists(RX_STATE, None),
+        "wiztree" => wz_dir().is_dir() || wz_old_install(),
+        "photoview" => pv_dir().is_dir(),
+        "rust-settings" => st_dir().is_dir(),
+        "rust-shortcuts" => ks_dir().is_dir(),
+        "rust-explorer-app" => files_dir().is_dir(),
+        "wintools" => wt_dir().is_dir(), // Notepad and the rest are still redirected to the exe that is gone
+        "debloat" => db_dir().is_dir() || debloat_undo_file("undo.txt").is_file(),
+        "purge" => pu_dir().is_dir(),
+        _ => false,
+    }
 }
 
 pub(crate) fn rollback() -> Result<String, String> {
     WARN.lock().unwrap().clear();
     init_soft();
     // reverse install order: rust-explorer (which switched Explorer off) goes before topbar, else the session is left with no panel and no shell
-    let errs: Vec<String> = PLUGINS.iter().rev().filter(|p| (p.installed)() || leftovers(p.name)).filter_map(|p| p.actions.and_then(|a| a.1().err().map(|e| format!("{}: {e}", p.name)))).collect();
-    updater_sync(); // nothing left: the update task and the installer copy go too
+    // A1-01: a failed rust-explorer removal blocks the topbar removal after it (selection::blocked_by);
+    // independent plugins still go, each failure is reported, and updater_sync runs only on full success
+    // (A1-04: it deletes the update task, the ARP entry and the journal folder).
+    let mut errs: Vec<String> = Vec::new();
+    let mut failed: Vec<(&str, bool)> = Vec::new();
+    let targets: Vec<&Plugin> = PLUGINS.iter().rev().filter(|p| (p.installed)() || leftovers(p.name)).collect();
+    for p in &targets {
+        let Some(a) = p.actions else { continue };
+        if let Some(dep) = blocked_by(p.name, false, &failed) {
+            errs.push(format!("{}: {}", p.name, tf!("пропущено: удаление {dep} не удалось", "skipped: removing {dep} failed", tw: "已略過：移除 {dep} 失敗")));
+            failed.push((p.name, false));
+            continue;
+        }
+        if let Err(e) = a.1() {
+            errs.push(format!("{}: {e}", p.name));
+            failed.push((p.name, false));
+        }
+    }
+    // A1-04: an uninstaller that returned Ok but left something behind still blocks the teardown
+    for p in &targets {
+        if !failed.iter().any(|&(n, _)| n == p.name) && leftovers(p.name) {
+            errs.push(format!("{}: {}", p.name, t!("удаление неполное, часть осталась", "removal is incomplete, part of it remained", tw: "移除不完整，仍有部分殘留")));
+        }
+    }
+    if errs.is_empty() {
+        updater_sync(); // nothing left: the update task and the installer copy go too
+    }
     let warnings = WARN.lock().unwrap().join(" | ");
     let note = if warnings.is_empty() { "" } else {
         log(&format!("rollback: {warnings}"));

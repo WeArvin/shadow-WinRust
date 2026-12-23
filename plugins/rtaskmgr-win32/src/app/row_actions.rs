@@ -5,70 +5,78 @@ use super::{*, menus::priority_rule_name};
 
 impl App {
     pub(super) fn act_process(&self, row: &Row, act: Act) {
-        let mut pids: Vec<u32> = row.pids.iter().copied().filter(|&p| p != 0).collect();
-        if pids.is_empty() {
+        let pids: Vec<u32> = row.pids.iter().copied().filter(|&p| p != 0).collect();
+        // Identity (pid + creation time + image) is captured before any confirmation dialog:
+        // if the process exits while the dialog sits open and its PID is reused, the action
+        // must land on nobody, not on the PID's new owner (A3-22). A PID absent from the
+        // snapshot is dropped, never retained blind.
+        let mut ids: Vec<sys::ProcId> = {
+            let d = self.data.borrow();
+            pids.iter().filter_map(|p| d.procs.iter().find(|x| x.pid == *p).map(|x| x.id())).collect()
+        };
+        if ids.is_empty() {
             return;
         }
         if matches!(act, Act::EndTask | Act::EndTree | Act::Suspend(true)) {
-            let d = self.data.borrow();
-            let total = pids.len();
-            pids.retain(|&p| d.sys.process(sysinfo::Pid::from_u32(p)).is_none_or(|x| !CRITICAL.contains(&x.name().to_string_lossy().to_lowercase().as_str())));
-            if pids.len() < total {
-                drop(d);
+            let total = ids.len();
+            ids.retain(|id| !sys::is_critical(&id.name));
+            if ids.len() < total {
                 self.toast(t!("Критичные системные процессы (csrss, lsass, smss и т.п.) защищены и пропущены", "Critical system processes (csrss, lsass, smss, etc.) are protected and skipped", ja: "重要なシステム プロセス (csrss、lsass、smss など) は保護されているためスキップされます", pt: "Processos críticos do sistema (csrss, lsass, smss etc.) são protegidos e ignorados", zh: "关键系统进程（csrss、lsass、smss 等）受保护，将被跳过", es: "Los procesos críticos del sistema (csrss, lsass, smss, etc.) están protegidos y se omiten", de: "Kritische Systemprozesse (csrss, lsass, smss usw.) sind geschützt und werden übersprungen", fr: "Les processus système critiques (csrss, lsass, smss, etc.) sont protégés et ignorés", tr: "Kritik sistem işlemleri (csrss, lsass, smss vb.) korunur ve atlanır", tw: "關鍵系統處理程序（csrss、lsass、smss 等）受到保護，已予略過", uk: "Критичні системні процеси (csrss, lsass, smss тощо) захищено та пропущено"));
-                if pids.is_empty() {
+                if ids.is_empty() {
                     return;
                 }
             }
         }
-        if (act == Act::EndTask && pids.len() > 1 || act == Act::EndTree) && !self.confirm(&tf!("Завершить процессов: {} (для дерева — вместе с потомками)?", "End {} processes (for a tree, together with their children)?", ja: "{} 個のプロセスを終了しますか (ツリーの場合は子プロセスも含む)?", pt: "Finalizar {} processos (no caso de árvore, junto com os filhos)?", zh: "结束 {} 个进程（若是进程树，将连同子进程一起结束）？", es: "¿Finalizar {} procesos (en un árbol, junto con sus procesos hijos)?", de: "{} Prozesse beenden (bei einer Struktur zusammen mit ihren untergeordneten Prozessen)?", fr: "Terminer {} processus (avec leurs enfants pour une arborescence) ?", tr: "{} işlem sonlandırılsın mı (ağaçsa alt işlemleriyle birlikte)?", tw: "確定要結束 {} 個處理程序（若為樹狀目錄，將連同子處理程序一併結束）？", uk: "Завершити процесів: {} (для дерева — разом із дочірніми)?", pids.len())) {
+        if (act == Act::EndTask && ids.len() > 1 || act == Act::EndTree) && !self.confirm(&tf!("Завершить процессов: {} (для дерева — вместе с потомками)?", "End {} processes (for a tree, together with their children)?", ja: "{} 個のプロセスを終了しますか (ツリーの場合は子プロセスも含む)?", pt: "Finalizar {} processos (no caso de árvore, junto com os filhos)?", zh: "结束 {} 个进程（若是进程树，将连同子进程一起结束）？", es: "¿Finalizar {} procesos (en un árbol, junto con sus procesos hijos)?", de: "{} Prozesse beenden (bei einer Struktur zusammen mit ihren untergeordneten Prozessen)?", fr: "Terminer {} processus (avec leurs enfants pour une arborescence) ?", tr: "{} işlem sonlandırılsın mı (ağaçsa alt işlemleriyle birlikte)?", tw: "確定要結束 {} 個處理程序（若為樹狀目錄，將連同子處理程序一併結束）？", uk: "Завершити процесів: {} (для дерева — разом із дочірніми)?", ids.len())) {
             return;
         }
         let report = |what: &str, ok: usize| {
-            self.toast(&if ok == pids.len() { tf!("{what}: готово ({ok})", "{what}: done ({ok})", ja: "{what}: 完了 ({ok})", pt: "{what}: concluído ({ok})", zh: "{what}：完成（{ok}）", es: "{what}: listo ({ok})", de: "{what}: erledigt ({ok})", fr: "{what} : terminé ({ok})", tr: "{what}: tamamlandı ({ok})", tw: "{what}：已完成（{ok}）", uk: "{what}: готово ({ok})") } else { tf!("{what}: удалось {ok} из {} — для остальных нужны права администратора{}", "{what}: {ok} of {} succeeded - the rest need administrator rights{}", ja: "{what}: {} 件中 {ok} 件が成功しました。残りは管理者権限が必要です{}", pt: "{what}: {ok} de {} concluídos - o restante exige direitos de administrador{}", zh: "{what}：{ok} 个成功，共 {} 个——其余需要管理员权限{}", es: "{what}: {ok} de {} correctos; el resto necesita permisos de administrador{}", de: "{what}: {ok} von {} erfolgreich - für den Rest sind Administratorrechte nötig{}", fr: "{what} : {ok} sur {} ont réussi ; les autres nécessitent les droits d’administrateur{}", tr: "{what}: {ok} / {} başarılı; kalanlar için yönetici izni gerekiyor{}", tw: "{what}：已完成 {ok}/{} 個——其餘需要系統管理員權限{}", uk: "{what}: вдалося {ok} з {} — для решти потрібні права адміністратора{}", pids.len(), if self.data.borrow().is_admin { "" } else { t!(" (меню «…» → «Перезапустить от имени администратора»)", " (menu '…' → 'Restart as administrator')", ja: " (メニュー「…」→「管理者として再起動」)", pt: " (menu '…' → 'Reiniciar como administrador')", zh: " （菜单「…」→「以管理员身份重启」）", es: " (menú «…» → «Reiniciar como administrador»)", de: " (Menü „…“ → „Als Administrator neu starten“)", fr: " (menu « … » → « Redémarrer en tant qu’administrateur »)", tr: " (menü '…' → 'Yönetici olarak yeniden başlat')", tw: " （選單「…」→「以系統管理員身分重新啟動」）", uk: " (меню «…» → «Перезапустити від імені адміністратора»)") }) });
+            self.toast(&if ok == ids.len() { tf!("{what}: готово ({ok})", "{what}: done ({ok})", ja: "{what}: 完了 ({ok})", pt: "{what}: concluído ({ok})", zh: "{what}：完成（{ok}）", es: "{what}: listo ({ok})", de: "{what}: erledigt ({ok})", fr: "{what} : terminé ({ok})", tr: "{what}: tamamlandı ({ok})", tw: "{what}：已完成（{ok}）", uk: "{what}: готово ({ok})") } else { tf!("{what}: удалось {ok} из {} — для остальных нужны права администратора{}", "{what}: {ok} of {} succeeded - the rest need administrator rights{}", ja: "{what}: {} 件中 {ok} 件が成功しました。残りは管理者権限が必要です{}", pt: "{what}: {ok} de {} concluídos - o restante exige direitos de administrador{}", zh: "{what}：{ok} 个成功，共 {} 个——其余需要管理员权限{}", es: "{what}: {ok} de {} correctos; el resto necesita permisos de administrador{}", de: "{what}: {ok} von {} erfolgreich - für den Rest sind Administratorrechte nötig{}", fr: "{what} : {ok} sur {} ont réussi ; les autres nécessitent les droits d’administrateur{}", tr: "{what}: {ok} / {} başarılı; kalanlar için yönetici izni gerekiyor{}", tw: "{what}：已完成 {ok}/{} 個——其餘需要系統管理員權限{}", uk: "{what}: вдалося {ok} з {} — для решти потрібні права адміністратора{}", ids.len(), if self.data.borrow().is_admin { "" } else { t!(" (меню «…» → «Перезапустить от имени администратора»)", " (menu '…' → 'Restart as administrator')", ja: " (メニュー「…」→「管理者として再起動」)", pt: " (menu '…' → 'Reiniciar como administrador')", zh: " （菜单「…」→「以管理员身份重启」）", es: " (menú «…» → «Reiniciar como administrador»)", de: " (Menü „…“ → „Als Administrator neu starten“)", fr: " (menu « … » → « Redémarrer en tant qu’administrateur »)", tr: " (menü '…' → 'Yönetici olarak yeniden başlat')", tw: " （選單「…」→「以系統管理員身分重新啟動」）", uk: " (меню «…» → «Перезапустити від імені адміністратора»)") }) });
         };
         match act {
             Act::EndTask => {
-                let d = self.data.borrow();
-                let ok = pids.iter().filter(|&&p| d.sys.process(sysinfo::Pid::from_u32(p)).is_some_and(|x| x.kill())).count();
-                drop(d);
+                let ok = ids.iter().filter(|id| sys::kill_id(id)).count();
                 report(t!("Завершение", "Ending", ja: "終了中", pt: "Finalizando", zh: "正在结束", es: "Finalizando", de: "Beenden", fr: "Arrêt en cours", tr: "Sonlandırılıyor", tw: "正在結束", uk: "Завершення"), ok);
             }
             Act::EndTree => {
-                let d = self.data.borrow();
-                let start = |p: u32| d.sys.process(sysinfo::Pid::from_u32(p)).map_or(0, |x| x.start_time());
-                let parents = tree_parents(d.procs.iter().map(|p| (p.pid, p.ppid, p.name.as_str())), start);
-                let all = descendants(&parents, &pids);
-                let ok = all.iter().filter(|&&p| d.sys.process(sysinfo::Pid::from_u32(p)).is_some_and(|x| x.kill())).count();
-                drop(d);
+                let all: Vec<sys::ProcId> = {
+                    let d = self.data.borrow();
+                    let starts: HashMap<u32, u64> = d.procs.iter().map(|p| (p.pid, p.start)).collect();
+                    let parents = tree_parents(d.procs.iter().map(|p| (p.pid, p.ppid, p.name.as_str())), |p| starts.get(&p).copied().unwrap_or(0));
+                    let roots: Vec<u32> = ids.iter().map(|i| i.pid).collect();
+                    descendants(&parents, &roots).iter()
+                        .filter_map(|p| d.procs.iter().find(|x| x.pid == *p).map(|x| x.id()))
+                        .filter(|id| !sys::is_critical(&id.name)).collect()
+                };
+                let ok = all.iter().filter(|id| sys::kill_id(id)).count();
                 self.toast(&tf!("Завершено {ok} из {} (с потомками)", "Ended {ok} of {} (with children)", ja: "{} 件中 {ok} 件を終了しました (子プロセス含む)", pt: "Finalizados {ok} de {} (com os filhos)", zh: "已结束 {ok} 个，共 {} 个（含子进程）", es: "Finalizados {ok} de {} (con sus hijos)", de: "{ok} von {} beendet (mit untergeordneten Prozessen)", fr: "{ok} sur {} terminés (avec les enfants)", tr: "{ok} / {} işlem sonlandırıldı (alt işlemleriyle)", tw: "已結束 {ok}/{} 個（含子處理程序）", uk: "Завершено {ok} із {} (із дочірніми)", all.len()));
             }
-            Act::Prio(c) => report(t!("Приоритет", "Priority", ja: "優先度", pt: "Prioridade", zh: "优先级", es: "Prioridad", de: "Priorität", fr: "Priorité", tr: "Öncelik", tw: "優先順序", uk: "Пріоритет"), pids.iter().filter(|&&p| sys::set_priority(p, c)).count()),
+            Act::Prio(c) => report(t!("Приоритет", "Priority", ja: "優先度", pt: "Prioridade", zh: "优先级", es: "Prioridad", de: "Priorität", fr: "Priorité", tr: "Öncelik", tw: "優先順序", uk: "Пріоритет"), ids.iter().filter(|id| sys::set_priority_id(id, c)).count()),
             Act::Suspend(on) => {
-                let ok: Vec<u32> = pids.iter().copied().filter(|&p| sys::suspend(p, on)).collect();
+                let ok: Vec<sys::ProcId> = ids.iter().filter(|id| sys::suspend_id(id, on)).cloned().collect();
                 {
                     let mut d = self.data.borrow_mut();
-                    for p in &ok {
-                        if on { d.suspended.insert(*p) } else { d.suspended.remove(p) };
+                    for id in &ok {
+                        if on { d.suspended.insert(id.key()) } else { d.suspended.remove(&id.key()) };
                     }
                 }
                 report(if on { t!("Приостановка", "Suspending", ja: "中断中", pt: "Suspendendo", zh: "正在挂起", es: "Suspendiendo", de: "Anhalten", fr: "Suspension en cours", tr: "Askıya alınıyor", tw: "正在暫停", uk: "Призупинення") } else { t!("Возобновление", "Resuming", ja: "再開中", pt: "Retomando", zh: "正在继续", es: "Reanudando", de: "Fortsetzen", fr: "Reprise en cours", tr: "Devam ettiriliyor", tw: "正在繼續", uk: "Продовження") }, ok.len());
             }
             Act::Efficiency => {
-                let on = !pids.iter().all(|p| self.data.borrow().efficiency.contains(p));
-                let ok: Vec<u32> = pids.iter().copied().filter(|&p| sys::set_efficiency(p, on)).collect();
+                let on = !ids.iter().all(|id| self.data.borrow().efficiency.contains(&id.key()));
+                let ok: Vec<sys::ProcId> = ids.iter().filter(|id| sys::set_efficiency_id(id, on)).cloned().collect();
                 {
                     let mut d = self.data.borrow_mut();
-                    for p in &ok {
-                        if on { d.efficiency.insert(*p) } else { d.efficiency.remove(p) };
+                    for id in &ok {
+                        if on { d.efficiency.insert(id.key()) } else { d.efficiency.remove(&id.key()) };
                     }
                 }
                 report(if on { t!("Режим эффективности включён", "Efficiency mode on", ja: "効率モードをオンにしました", pt: "Modo de eficiência ligado", zh: "能效模式已开启", es: "Modo de eficiencia activado", de: "Effizienzmodus an", fr: "Mode d’efficacité activé", tr: "Verimlilik modu açık", tw: "已開啟效率模式", uk: "Режим ефективності увімкнено") } else { t!("Режим эффективности выключен", "Efficiency mode off", ja: "効率モードをオフにしました", pt: "Modo de eficiência desligado", zh: "能效模式已关闭", es: "Modo de eficiencia desactivado", de: "Effizienzmodus aus", fr: "Mode d’efficacité désactivé", tr: "Verimlilik modu kapalı", tw: "已關閉效率模式", uk: "Режим ефективності вимкнено") }, ok.len());
             }
-            Act::Affinity(half) => report(t!("Привязка к ядрам", "Core affinity", ja: "コア アフィニティ", pt: "Afinidade de núcleos", zh: "CPU 相关性", es: "Afinidad de núcleos", de: "Kernaffinität", fr: "Affinité des cœurs", tr: "Çekirdek ataması", tw: "核心親和性", uk: "Прив'язка до ядер"), pids.iter().filter(|&&p| sys::set_affinity(p, half)).count()),
+            Act::Affinity(half) => report(t!("Привязка к ядрам", "Core affinity", ja: "コア アフィニティ", pt: "Afinidade de núcleos", zh: "CPU 相关性", es: "Afinidad de núcleos", de: "Kernaffinität", fr: "Affinité des cœurs", tr: "Çekirdek ataması", tw: "核心親和性", uk: "Прив'язка до ядер"), ids.iter().filter(|id| sys::set_affinity_id(id, half)).count()),
             Act::OpenDir => {
                 let d = self.data.borrow();
-                let path = pids.iter().find_map(|&p| d.procs.iter().find(|x| x.pid == p).and_then(|x| x.exe.clone()));
+                let path = ids.iter().find_map(|id| d.procs.iter().find(|x| x.pid == id.pid && x.start == id.start).and_then(|x| x.exe.clone()));
                 drop(d);
                 match path {
                     Some(p) => winrust_common::reveal(&p.replace("\\..\\", "\\")),
@@ -77,7 +85,7 @@ impl App {
             }
             Act::CopyCmd => {
                 let d = self.data.borrow();
-                let cmd = process_cmd(&d, pids[0]);
+                let cmd = process_cmd(&d, ids[0].pid);
                 drop(d);
                 if cmd.is_empty() {
                     self.toast(t!("Командная строка недоступна для этого процесса", "Command line unavailable for this process", ja: "このプロセスのコマンド ラインを取得できません", pt: "Linha de comando indisponível para este processo", zh: "此进程无法获取命令行", es: "Línea de comandos no disponible para este proceso", de: "Befehlszeile für diesen Prozess nicht verfügbar", fr: "Ligne de commande indisponible pour ce processus", tr: "Bu işlemin komut satırı alınamıyor", tw: "無法取得此處理程序的命令列", uk: "Командний рядок недоступний для цього процесу"));
@@ -88,7 +96,7 @@ impl App {
             }
             Act::RulePriority(class) => {
                 let mut d = self.data.borrow_mut();
-                let Some(name) = priority_rule_name(&d.procs, &pids) else { return };
+                let Some(name) = priority_rule_name(&d.procs, &ids.iter().map(|i| i.pid).collect::<Vec<_>>()) else { return };
                 store::set_priority_rule(&mut d.rules, &name, class);
                 d.reset_rule_timers();
                 drop(d);
@@ -98,7 +106,7 @@ impl App {
             Act::RuleLower | Act::RuleNotify => {
                 let name = {
                     let d = self.data.borrow();
-                    d.procs.iter().find(|p| p.pid == pids[0]).map(|p| p.name.to_lowercase())
+                    d.procs.iter().find(|p| p.pid == ids[0].pid && p.start == ids[0].start).map(|p| p.name.to_lowercase())
                 };
                 let Some(name) = name else { return };
                 let act = if act == Act::RuleLower { store::RuleAct::Lower } else { store::RuleAct::Notify };
@@ -165,6 +173,14 @@ impl App {
             _ => return,
         };
         let Some(id) = crate::boost::Id::from_key(&row.key) else { return };
+        if on && matches!(id, crate::boost::Id::Game | crate::boost::Id::Work) {
+            // Name what may be closed before closing it (A3-25); only this session/user,
+            // graceful close first, protected processes (sshd/Tailscale/Unity/Bee) never.
+            let names = crate::boost::profile_proc_names(id).join(", ");
+            if !self.confirm(&tf!("Профиль закроет (сначала обычным закрытием окна) программы текущего пользователя, если они запущены: {}. Чужие сеансы и защищённые процессы (sshd, Tailscale, Unity, Bee) не затрагиваются. Включить?", "The profile will close (gracefully first) these programs of the current user if they are running: {}. Other sessions and protected processes (sshd, Tailscale, Unity, Bee) are never touched. Enable?", tw: "設定檔將關閉（先以正常方式）目前使用者的這些程式（如正在執行）：{}。其他工作階段和受保護的處理程序（sshd、Tailscale、Unity、Bee）永遠不會被觸碰。啟用嗎？", names)) {
+                return;
+            }
+        }
         if on && id == crate::boost::Id::Defender && !self.confirm(t!("Defender перестанет проверять кэши сборки и библиотеки игр (cargo, npm, pip, Steam, Epic…). Вредоносный файл в этих папках не будет найден при открытии. Включить?", "Defender will stop scanning build caches and game libraries (cargo, npm, pip, Steam, Epic…). A malicious file in those folders will not be caught when opened. Enable?", ja: "Defender はビルド キャッシュとゲーム ライブラリ (cargo、npm、pip、Steam、Epic…) のスキャンを停止します。これらのフォルダー内の悪意のあるファイルは、開いても検出されません。有効にしますか?", pt: "O Defender vai deixar de verificar caches de compilação e bibliotecas de jogos (cargo, npm, pip, Steam, Epic…). Um arquivo malicioso nessas pastas não será detectado ao ser aberto. Ativar?", zh: "Defender 将不再扫描编译缓存和游戏库（cargo、npm、pip、Steam、Epic…）。这些文件夹中的恶意文件在被打开时不会被拦截。要启用吗？", es: "Defender dejará de analizar las cachés de compilación y las bibliotecas de juegos (cargo, npm, pip, Steam, Epic…). Un archivo malicioso en esas carpetas no se detectará al abrirlo. ¿Activar?", de: "Defender prüft die Caches von Builds und Spielebibliotheken (cargo, npm, pip, Steam, Epic …) nicht mehr. Eine schädliche Datei in diesen Ordnern wird beim Öffnen nicht erkannt. Aktivieren?", fr: "Defender cessera d’analyser les caches de compilation et les bibliothèques de jeux (cargo, npm, pip, Steam, Epic…). Les fichiers malveillants présents dans ces dossiers ne seront pas détectés à leur ouverture. Activer ?", tr: "Defender derleme önbelleklerini ve oyun kitaplıklarını (cargo, npm, pip, Steam, Epic…) taramayı bırakacak. Bu klasörlerdeki kötü amaçlı dosyalar açıldığında yakalanmayabilir. Etkinleştirilsin mi?", tw: "Defender 將停止掃描建置快取與遊戲庫（cargo、npm、pip、Steam、Epic…）。開啟這些資料夾中的惡意檔案時將不會被攔截。確定要啟用嗎？", uk: "Defender перестане перевіряти кеші збірки та бібліотеки ігор (cargo, npm, pip, Steam, Epic…). Шкідливий файл у цих теках не буде виявлено під час відкриття. Увімкнути?")) {
             return;
         }
@@ -172,7 +188,7 @@ impl App {
             return;
         }
         // донор токена для программ, которые профиль запустит обратно: sihost.exe работает в каждом сеансе без повышения
-        let donors: Vec<u32> = self.data.borrow().procs.iter().filter(|p| p.name.eq_ignore_ascii_case("sihost.exe")).map(|p| p.pid).collect();
+        let donors: Vec<sys::ProcId> = self.data.borrow().procs.iter().filter(|p| p.name.eq_ignore_ascii_case("sihost.exe")).map(|p| p.id()).collect();
         match crate::boost::start(id, on, donors) {
             Ok(()) => self.toast(&tf!("{}: выполняется…", "{}: running…", ja: "{}: 実行中…", pt: "{}: executando…", zh: "{}：正在运行…", es: "{}: en curso…", de: "{}: wird ausgeführt …", fr: "{} : en cours d’exécution…", tr: "{}: çalışıyor…", tw: "{}：正在執行…", uk: "{}: виконується…", id.title())),
             Err(e) => self.toast(&format!("{}: {e}", id.title())),

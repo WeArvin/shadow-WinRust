@@ -91,18 +91,66 @@ pub(crate) fn bar_uninstall() -> Result<(), String> {
     let _ = crate::task::delete("topbar");
     let _ = run("reg", &["delete", RUN_KEY, "/v", "reshell", "/f"]);
     let _ = crate::task::delete("reshell");
+    // A1-04: an autostart that survives would relaunch a deleted bar at sign-in; that is partial removal
+    for task in ["topbar", "reshell"] {
+        if crate::task::exists(task) {
+            return Err(tf!("задача {task} не удалена", "the {task} task was not deleted", tw: "{task} 工作未被刪除"));
+        }
+    }
+    for v in ["topbar", "reshell"] {
+        if reg_str(RUN_KEY, v).is_some() {
+            return Err(tf!("значение Run\\{v} не удалено", "the Run\\{v} value was not deleted", tw: "Run\\{v} 值未被刪除"));
+        }
+    }
     let _ = run("taskkill", &["/f", "/im", "reshell.exe"]);
     let _ = run("taskkill", &["/f", "/im", "topbar.exe"]);
     let _ = run("taskkill", &["/f", "/im", "oxid-settings.exe"]);
-    let _ = profile_uninstall();
     let exe = bar_dir().join("topbar.exe"); // a killed bar cannot restore the taskbar itself
     let r = if exe.is_file() { run(exe.to_str().unwrap(), &["--restore"]) } else { Ok(()) };
     if !rx_dir().join("rust-explorer.exe").is_file() {
         winrust_common::settings::ensure_explorer_shell(); // with rust-explorer still there, rs-shell keeps the session
     }
-    if r.is_ok() {
-        let _ = fs::remove_dir_all(bar_dir()); // a failed restore keeps the exe, so the uninstall can be repeated
+    r?; // a failed restore keeps the exe, so the uninstall can be repeated
+    profile_uninstall()?; // likewise: a profile block that stays is reported, exe still there for a retry
+    match fs::remove_dir_all(bar_dir()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", bar_dir().display())),
     }
     cleaner_release(tm_dir().join("rtaskmgr-win32.exe").is_file());
-    r
+    Ok(())
+}
+
+/// A1-01: rust-explorer may only replace Explorer over a topbar that is really there and working, not
+/// just an exe file an antivirus or a failed install left behind. Statically checkable here: the exe,
+/// an autostart (the logon task or the Run value pointing at it), and a running process from that path
+/// (started now through the task/Run route when it is not up yet, then waited for briefly).
+pub(crate) fn topbar_ready() -> Result<(), String> {
+    let exe = bar_dir().join("topbar.exe");
+    let missing = || t!("сначала установите topbar: без него после отключения Explorer не будет панели", "install topbar first: without it there will be no bar after Explorer is disabled", tw: "請先安裝 topbar：沒有它，停用 Explorer 後將沒有工作列").to_string();
+    if !exe.is_file() {
+        return Err(missing());
+    }
+    let autostart = crate::task::exists("topbar")
+        || reg_str(RUN_KEY, "topbar").is_some_and(|v| v.to_lowercase().contains(&exe.display().to_string().to_lowercase()));
+    if !autostart {
+        return Err(t!("topbar установлен не полностью (нет задачи запуска): переустановите topbar, прежде чем отключать Explorer", "topbar is not fully installed (no logon task or Run entry): reinstall topbar before disabling Explorer", tw: "topbar 尚未完整安裝（沒有登入工作或 Run 項目）：停用 Explorer 前請重新安裝 topbar").into());
+    }
+    let running = || {
+        let want = exe.display().to_string().to_lowercase();
+        winrust_common::proc::pids("topbar.exe").into_iter().any(|pid| winrust_common::proc::exe_path(pid).is_some_and(|e| e.to_lowercase() == want))
+    };
+    if running() {
+        return Ok(());
+    }
+    if crate::task::run("topbar").is_err() {
+        let _ = winrust_common::launch::program(&exe.to_string_lossy());
+    }
+    for _ in 0..25 {
+        thread::sleep(std::time::Duration::from_millis(200));
+        if running() {
+            return Ok(());
+        }
+    }
+    Err(t!("topbar не запустился: Explorer не будет отключён, пока панель не работает", "topbar did not start: Explorer will not be disabled until the bar works", tw: "topbar 未能啟動：在工作列能運作前不會停用 Explorer").into())
 }

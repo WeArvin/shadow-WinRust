@@ -16,11 +16,12 @@ pub const CAP: usize = 60; // точек на графиках (≈ минута
 /// Постоянная времени сглаживания нагрузки процессов, с: при такте в 1 с это прежнее «среднее за 30 замеров» (2/31).
 /// Считается по времени, а не по замерам, чтобы частота обновления не меняла окно усреднения.
 pub(super) const EMA_SECS: f64 = 15.0;
-pub const CRITICAL: [&str; 8] = ["system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe"];
+pub use sys::CRITICAL;
 
 #[derive(Clone)]
 pub struct Proc {
     pub pid: u32,
+    pub start: u64, // creation time (unix s): with pid+exe this is the identity actions re-verify (A3-22)
     pub ppid: u32,
     pub name: String,
     pub exe: Option<String>,
@@ -119,18 +120,18 @@ pub struct Data {
     pub sys: System,
     nets: Networks,
     pub procs: Vec<Proc>,
-    ema: HashMap<u32, f32>,
+    ema: HashMap<(u32, u64), f32>, // (pid,start): a reused PID starts clean
     pub svcs: Vec<sys::Svc>,
     pub svc_pids: HashMap<u32, Vec<String>>,
     pub startup: Vec<startup::Item>,
     pub hist: Vec<Vec<String>>,
     pub series: Series,
     pub rules: Vec<Rule>,
-    rule_cnt: HashMap<(usize, u32), u32>,
+    rule_cnt: HashMap<(usize, u32, u64), u32>,
     acc: HistAcc,
     pub cfg: store::Settings,
     sig: suspect::SigCache,
-    susp_info: HashMap<u32, (u8, u32)>,
+    susp_info: HashMap<(u32, u64), (u8, u32)>,
     pub net: HashMap<u32, f64>,
     pub etw: Option<net::Session>,
     pub perf: Option<perf::Perf>,
@@ -152,8 +153,8 @@ pub struct Data {
     pub tick_ms: u32,
     prev: Instant,
     pub is_admin: bool,
-    pub efficiency: std::collections::HashSet<u32>, // процессы, которым мы включили режим эффективности
-    pub suspended: std::collections::HashSet<u32>,  // процессы, которые мы приостановили
+    pub efficiency: std::collections::HashSet<(u32, u64)>, // (pid,start) процессов в режиме эффективности
+    pub suspended: std::collections::HashSet<(u32, u64)>,  // (pid,start) приостановленных процессов
     pub disk_total: u64,
     pub hw_mem: hw::MemHw,
     pub gpus: Vec<GpuState>,
@@ -161,7 +162,7 @@ pub struct Data {
     pub nics: Vec<NicState>,
     nvml: Option<hw::Nvml>,
     nvml_tried: bool,
-    user_cache: HashMap<u32, String>,
+    user_cache: HashMap<(u32, u64), String>,
     /// Температуру GPU читаем, пока открыта страница GPU (или всегда, если включено в параметрах):
     /// опрос драйвера может будить дискретную видеокарту ноутбука.
     pub want_gpu_temp: bool,
@@ -186,6 +187,12 @@ pub fn timestamp() -> String {
 
 pub fn group_key(name: &str) -> String {
     name.to_lowercase()
+}
+
+impl Proc {
+    pub fn id(&self) -> sys::ProcId {
+        sys::ProcId { pid: self.pid, start: self.start, name: self.name.clone(), exe: self.exe.clone() }
+    }
 }
 
 impl Data {
@@ -322,13 +329,15 @@ mod tests {
             .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
         let image = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().to_string();
         let snapshot = |pid| Proc {
-            pid, ppid: 0, name: image.to_uppercase(), exe: None,
+            pid, start: sys::identity_of(pid).map_or(0, |i| i.start), ppid: 0, name: image.to_uppercase(),
+            exe: sys::identity_of(pid).and_then(|i| i.exe),
             cpu: 0.0, avg: 0.0, mem: 0, commit: 0, disk: 0.0, net: 0.0,
             gpu: 0.0, reasons: vec![], title: None, user: String::new(),
         };
         let child = spawn();
         assert!(sys::set_priority(child.0.id(), NORMAL_PRIORITY_CLASS));
-        assert!(!sys::ensure_priority(child.0.id(), "different-image.exe", BELOW_NORMAL_PRIORITY_CLASS));
+        let wrong = sys::ProcId { pid: child.0.id(), start: 1, name: "different-image.exe".into(), exe: None };
+        assert!(!sys::ensure_priority_id(&wrong, BELOW_NORMAL_PRIORITY_CLASS)); // stale identity: PID-reuse guard
         assert_eq!(sys::priority_name(child.0.id()), sys::PRIORITIES[2].0);
         let mut d = Data::new(store::Settings::default());
         store::set_priority_rule(&mut d.rules, &image, BELOW_NORMAL_PRIORITY_CLASS);
@@ -378,7 +387,7 @@ mod tests {
         d.apply_rules(1);
         assert_eq!(d.rules[0].hits, 0);
         assert_eq!(sys::priority_name(second.0.id()), sys::PRIORITIES[2].0);
-        d.rule_cnt.insert((0, second.0.id()), 59);
+        d.rule_cnt.insert((0, second.0.id(), 1), 59);
         d.reset_rule_timers();
         assert!(d.rule_cnt.is_empty());
     }

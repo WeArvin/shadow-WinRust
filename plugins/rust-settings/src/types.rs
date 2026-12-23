@@ -184,9 +184,11 @@ pub(crate) enum Prompt {
     Ssid,
     /// The proxy address (false) or the proxy script address (true).
     Proxy(bool),
-    /// An 802.1X network: first the user name, then the password.
+    /// An 802.1X network: user name, password, then the RADIUS server name whose
+    /// certificate must validate (A3-32: never silently off).
     EapUser(wifi::Net),
     EapPass(wifi::Net, String),
+    EapServer(wifi::Net, String, String),
     /// The network and whether it is a hidden one (then an empty password means an open network).
     Key(wifi::Net, bool),
     /// The mobile hotspot's network name / password.

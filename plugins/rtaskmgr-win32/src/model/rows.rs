@@ -62,9 +62,9 @@ pub(super) fn proc_row(d: &Data, key: String, depth: u8, name: String, members: 
     let net: f64 = members.iter().map(|p| p.net).sum();
     let gpu: f32 = members.iter().map(|p| p.gpu).fold(0.0, f32::max);
     let sev = members.iter().flat_map(|p| p.reasons.iter()).map(|r| r.sev).max().unwrap_or(0);
-    let status = if members.iter().all(|p| d.suspended.contains(&p.pid)) {
+    let status = if members.iter().all(|p| d.suspended.contains(&(p.pid, p.start))) {
         t!("Приостановлен", "Suspended", ja: "中断中", pt: "Suspenso", zh: "已挂起", es: "Suspendido", de: "Angehalten", fr: "Suspendu", tr: "Askıya alınmış", tw: "已暫停", uk: "Призупинено")
-    } else if members.iter().all(|p| d.efficiency.contains(&p.pid)) {
+    } else if members.iter().all(|p| d.efficiency.contains(&(p.pid, p.start))) {
         t!("Эффективность", "Efficiency", ja: "効率", pt: "Eficiência", zh: "能效", es: "Eficiencia", de: "Effizienz", fr: "Efficacité", tr: "Verimlilik", tw: "效率", uk: "Ефективність")
     } else {
         ""

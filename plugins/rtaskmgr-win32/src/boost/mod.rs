@@ -14,7 +14,16 @@ mod shell;
 
 #[cfg(test)]
 pub use profiles::parse_profile;
-use profiles::{active_profile, profile_off, profile_on};
+use profiles::{GAME_PROCS, WORK_PROCS, active_profile, profile_off, profile_on};
+
+/// Process names a profile may close, for the confirmation list (A3-25).
+pub fn profile_proc_names(id: Id) -> Vec<&'static str> {
+    match id {
+        Id::Game => GAME_PROCS.iter().map(|p| p.0).collect(),
+        Id::Work => WORK_PROCS.iter().map(|p| p.0).collect(),
+        _ => vec![],
+    }
+}
 use shell::{SHELL_EXES, debugger, ours, shell_blocked, shell_set};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -106,11 +115,11 @@ pub fn take_done() -> Vec<String> {
 }
 
 fn program_files() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()))
+    PathBuf::from(winrust_common::launch::program_files_dir()) // known folder, not the elevated environment
 }
 
 pub(super) fn program_data() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()))
+    PathBuf::from(winrust_common::launch::program_data_dir())
 }
 
 fn topbar_installed() -> bool {
@@ -156,7 +165,7 @@ pub fn state(id: Id, is_admin: bool) -> State {
 }
 
 /// Запускает включение/выключение в фоне. Err — сразу понятно, что нельзя (текст для подсказки).
-pub fn start(id: Id, on: bool, donors: Vec<u32>) -> Result<(), String> {
+pub fn start(id: Id, on: bool, donors: Vec<crate::sys::ProcId>) -> Result<(), String> {
     match state(id, true) {
         State::Busy => return Err(t!("уже выполняется", "already running", ja: "すでに実行中", pt: "já em execução", zh: "已在运行", es: "ya está en marcha", de: "läuft bereits", fr: "déjà en cours d’exécution", tr: "zaten çalışıyor", tw: "已在執行中", uk: "уже виконується").into()),
         State::Unavailable(why) => return Err(why),
@@ -179,7 +188,7 @@ pub fn start(id: Id, on: bool, donors: Vec<u32>) -> Result<(), String> {
     Ok(())
 }
 
-fn run(id: Id, on: bool, donors: &[u32]) -> Result<String, String> {
+fn run(id: Id, on: bool, donors: &[crate::sys::ProcId]) -> Result<String, String> {
     match id {
         Id::Game | Id::Work if on => profile_on(id, donors),
         Id::Game | Id::Work => profile_off(donors),

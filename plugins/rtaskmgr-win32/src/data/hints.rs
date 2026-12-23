@@ -9,18 +9,18 @@ impl Data {
             let rule = self.rules[ri].clone();
             for p in self.procs.iter().filter(|p| rule.matches(&p.name)) {
                 if let RuleAct::Priority(class) = rule.act {
-                    if !CRITICAL.contains(&p.name.to_lowercase().as_str()) && sys::ensure_priority(p.pid, &p.name, class) {
+                    if !CRITICAL.contains(&p.name.to_lowercase().as_str()) && sys::ensure_priority_id(&p.id(), class) {
                         self.rules[ri].hits += 1;
                     }
                     continue;
                 }
                 // An explicit priority takes precedence over the CPU-threshold lowering rule.
                 if rule.act == RuleAct::Lower && self.rules.iter().any(|r| matches!(r.act, RuleAct::Priority(_)) && r.matches(&p.name)) {
-                    self.rule_cnt.remove(&(ri, p.pid));
+                    self.rule_cnt.remove(&(ri, p.pid, p.start));
                     continue;
                 }
-                if p.cpu > rule.cpu && !CRITICAL.contains(&p.name.to_lowercase().as_str()) {
-                    let c = self.rule_cnt.entry((ri, p.pid)).or_insert(0);
+                if p.cpu > rule.cpu && !sys::is_protected(&p.name) { // automatic rules never throttle sshd/Tailscale/Unity/Bee (A3-25)
+                    let c = self.rule_cnt.entry((ri, p.pid, p.start)).or_insert(0);
                     *c += step;
                     if *c >= rule.secs {
                         *c = 0;
@@ -28,7 +28,7 @@ impl Data {
                             RuleAct::Priority(_) => unreachable!(),
                             RuleAct::Lower => {
                                 let now = sys::priority_name(p.pid); // «Низкий» уже ниже: не повышать
-                                if now != sys::PRIORITIES[0].0 && now != sys::PRIORITIES[1].0 && sys::set_priority(p.pid, sys::PRIORITIES[1].1) {
+                                if now != sys::PRIORITIES[0].0 && now != sys::PRIORITIES[1].0 && sys::set_priority_id(&p.id(), sys::PRIORITIES[1].1) {
                                     notes.push(tf!("Правило: «{}» (PID {}) грузил ЦП > {:.0}% — приоритет понижен", "Rule: '{}' (PID {}) used CPU > {:.0}% - priority lowered", ja: "ルール: '{}' (PID {}) が CPU {:.0}% 超を使用 - 優先度を下げました", pt: "Regra: '{}' (PID {}) usou CPU > {:.0}% - prioridade reduzida", zh: "规则：「{}」（PID {}）CPU 占用超过 {:.0}%——已降低优先级", es: "Regla: «{}» (PID {}) usó CPU > {:.0}%; prioridad reducida", de: "Regel: „{}“ (PID {}) hat CPU > {:.0} % genutzt - Priorität gesenkt", fr: "Règle : la priorité de '{}' (PID {}) a été réduite après une utilisation du processeur > { :.0} %", tr: "Kural: '{}' (PID {}) CPU'yu %{:.0} kullandı; önceliği düşürüldü", tw: "規則：「{}」（PID {}）的 CPU 使用率超過 {:.0}%——已降低優先順序", uk: "Правило: «{}» (PID {}) навантажував ЦП > {:.0}% — пріоритет знижено", p.name, p.pid, rule.cpu));
                                     self.rules[ri].hits += 1;
                                 }
@@ -40,7 +40,7 @@ impl Data {
                         }
                     }
                 } else {
-                    self.rule_cnt.remove(&(ri, p.pid));
+                    self.rule_cnt.remove(&(ri, p.pid, p.start));
                 }
             }
         }

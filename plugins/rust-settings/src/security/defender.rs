@@ -85,7 +85,7 @@ pub(super) fn read_threats() {
     }
     std::thread::spawn(|| {
         use std::os::windows::process::CommandExt;
-        let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default()).join(r"System32\wevtutil.exe");
+        let exe = winrust_common::launch::system_program("wevtutil.exe"); // absolute System32 path (A3-28)
         let args = ["qe", "Microsoft-Windows-Windows Defender/Operational", "/q:*[System[(EventID=1116 or EventID=1117)]]", "/c:100", "/rd:true", "/f:xml", "/uni:true"];
         let xml = std::process::Command::new(exe).args(args).creation_flags(NO_WINDOW).output().map_or_else(|_| vec![], |o| o.stdout);
         let wide: Vec<u16> = xml.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
@@ -210,7 +210,7 @@ pub(crate) fn restore(path: String) {
             System::Threading::{INFINITE, WaitForSingleObject},
             UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
         };
-        let exe = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"Windows Defender\MpCmdRun.exe");
+        let exe = std::path::PathBuf::from(winrust_common::launch::program_files_dir()).join(r"Windows Defender\MpCmdRun.exe");
         let (verb, exe, args) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&format!("-Restore -FilePath {}", quote_win_arg(&path))));
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -234,7 +234,7 @@ pub(crate) fn defender(args: Vec<String>) {
     }
     std::thread::spawn(move || {
         use std::os::windows::process::CommandExt;
-        let exe = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"Windows Defender\MpCmdRun.exe");
+        let exe = std::path::PathBuf::from(winrust_common::launch::program_files_dir()).join(r"Windows Defender\MpCmdRun.exe");
         let ok = std::process::Command::new(exe).args(&args).creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
         BUSY.store(false, SeqCst);
         forget();

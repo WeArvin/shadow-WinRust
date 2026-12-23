@@ -289,7 +289,7 @@ pub fn watch(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::profile::{eap_profile_xml, eap_user_xml, profile_xml};
+    use super::profile::{eap_profile_xml, eap_user_xml, profile_xml, valid_server_name};
 
     fn n(s: &str, q: u32, c: bool, p: Option<&str>) -> Net {
         Net { ssid: s.into(), raw: s.as_bytes().to_vec(), quality: q, connected: c, profile: p.map(Into::into), sec: Some(Sec::Wpa2 { tkip: false }), eap: None, iface: unsafe { std::mem::zeroed() } }
@@ -308,8 +308,15 @@ mod tests {
         let u = eap_user_xml("CORP\\ann<", "p&w");
         assert!(u.contains("<MsChapV2:Username>ann&lt;</MsChapV2:Username>") && u.contains("<MsChapV2:LogonDomain>CORP</MsChapV2:LogonDomain>") && u.contains("<MsChapV2:Password>p&amp;w</MsChapV2:Password>"));
         assert!(eap_user_xml("bob", "x").contains("<MsChapV2:LogonDomain></MsChapV2:LogonDomain>"));
-        let p = eap_profile_xml("corp", b"corp", "WPA2", false);
+        let p = eap_profile_xml("corp", b"corp", "WPA2", false, "radius.corp.example");
         assert!(p.contains("<useOneX>true</useOneX>") && p.contains("<authentication>WPA2</authentication>") && p.contains("<hex>636F7270</hex>"));
+        // A3-32: validation on, pinned to the named server, prompt not disabled
+        assert!(p.contains("<msPeap:ServerNames>radius.corp.example</msPeap:ServerNames>"));
+        assert!(p.contains("<msPeap:DisableUserPromptForServerValidation>false</msPeap:DisableUserPromptForServerValidation>"));
+        assert!(valid_server_name("radius.corp.example") && valid_server_name("radius-1"));
+        for bad in ["", " ", "a b", "a/b", "<x>", ".radius", "radius..example", "radius."] {
+            assert!(!valid_server_name(bad), "{bad}");
+        }
         assert_eq!(eap_of(true, DOT11_AUTH_ALGO_RSNA), Some("WPA2"));
         assert_eq!(eap_of(true, DOT11_AUTH_ALGO_RSNA_PSK), None);
     }

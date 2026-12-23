@@ -89,21 +89,20 @@ pub(crate) fn autoupdate(approved: Option<&str>) -> Result<String, String> {
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     let r = check(&work, approved);
-    let swapped_self = r.as_ref().is_ok_and(|m| m.contains("WinRust.exe"));
-    if swapped_self {
-        if let Ok(v) = fs::read_to_string(version_file()) {
-            sync_arp_version(&v);
-        }
+    // A1-02: stage 2 is decided from the markers on disk, not from stage 1's message text. A partial
+    // run that swapped WinRust.exe but failed another file leaves version.txt behind; the later run
+    // that completes it no longer lists WinRust.exe, yet plugins.txt != version.txt still hands over
+    // to the new self. A failed stage 2 is likewise retried on the next run for the same reason.
+    let marker = |f: &str| fs::read_to_string(home().join(f)).unwrap_or_default();
+    let (version_txt, plugins_txt) = (marker("version.txt"), marker("plugins.txt"));
+    if marker_outdated(current(), &version_txt) {
+        sync_arp_version(&version_txt);
     }
     let _ = fs::remove_dir_all(&work);
     // Release UpdateLock before invoking the newly swapped WinRust.exe so legacy releases (like v0.8.7)
     // that fall back to `WinRust.exe autoupdate` can acquire the mutex cleanly.
     drop(lock);
-    let plugins_pending = fs::read_to_string(version_file()).ok().is_some_and(|v| {
-        let v = v.trim();
-        !v.is_empty() && fs::read_to_string(home().join("plugins.txt")).ok().is_none_or(|p| p.trim() != v)
-    });
-    let own = if swapped_self || (is_standalone_updater() && r.is_ok() && plugins_pending) {
+    let own = if stage2_via_self(&version_txt, &plugins_txt, current(), running_is_self_exe(), is_standalone_updater()) {
         run_self_apply()
     } else if approved.is_some() && r.is_err() {
         Ok(String::new())

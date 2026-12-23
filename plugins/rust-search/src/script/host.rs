@@ -72,10 +72,14 @@ impl Host for NullHost {
     }
 }
 
-/// What `open()` may open: web pages, Windows settings pages, shell folders, existing folders and documents. Never a
-/// program or a script (an .exe, a shortcut, a .bat ...): a script mod must not be able to run code outside the sandbox.
+/// What `open()` may open once the permission allows it (see `Perms::may_open`): web pages, Windows settings
+/// pages, shell folders, existing folders and documents. Never a program or a script: a script mod must not
+/// run code outside the sandbox, so document types are an allowlist. The old blocklist missed rdp, msix,
+/// scf, chm, iso, theme, inf, xll and the macro templates (dotm/xltm/potm...), and a symlink named doc.txt
+/// pointing at cmd.exe passed it by name.
 pub fn may_open(t: &str) -> bool {
-    let l = t.trim().to_ascii_lowercase();
+    let t = t.trim();
+    let l = t.to_ascii_lowercase();
     if l.starts_with("https://") || l.starts_with("http://") || l.starts_with("ms-settings:") {
         return true;
     }
@@ -83,16 +87,31 @@ pub fn may_open(t: &str) -> bool {
         // a folder's name only: shell:System\cmd.exe and shell:AppsFolder\... start programs
         return !folder.is_empty() && folder.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ');
     }
-    // no UNC (merely looking at it logs on to that server), no stream names, no trailing dot Windows would drop
+    // no UNC (merely looking at it logs on to that server) and no stream names (ADS)
     let slash = |c: &&u8| matches!(**c, b'\\' | b'/');
-    if l.as_bytes().iter().take(2).filter(slash).count() == 2 || l.ends_with('.') || l.get(2..).is_some_and(|r| r.contains(':')) {
+    if l.as_bytes().iter().take(2).filter(slash).count() == 2 || l.get(2..).is_some_and(|r| r.contains(':')) {
         return false;
     }
-    const RUNS: &[&str] = &[
-        "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "scr", "pif", "lnk", "url", "reg", "hta", "cpl", "msc", "jar", "appref-ms", "application", "settingcontent-ms", "library-ms", "search-ms", "py", "pyw", "ws", "diagcab",
+    // no component with a trailing dot/space/tab: Win32 strips those, so the name checked here would not
+    // be the name Windows opens (`cmd.exe `, `dir \file.txt`)
+    if t.split(['\\', '/']).any(|part| part.ends_with(['.', ' ', '\t']) && !matches!(part, "." | "..")) {
+        return false;
+    }
+    let p = std::path::Path::new(t);
+    if !p.is_absolute() {
+        return false;
+    }
+    // resolve links, junctions and `..` the way Windows will, then judge the real target
+    let Ok(real) = p.canonicalize() else { return false };
+    if real.is_dir() {
+        return true;
+    }
+    // documents and media only: no html/svg/xml (script), no macro-enabled Office formats, no installers,
+    // disk images, shortcuts or anything else with an active association
+    const DOCS: &[&str] = &[
+        "txt", "md", "log", "csv", "tsv", "json", "toml", "yaml", "yml", "ini", "cfg", "conf", "pdf", "rtf", "doc", "docx", "dotx", "xls", "xlsx", "xltx", "ppt", "pptx", "potx", "odt", "ods", "odp", "epub", "mobi", "png", "jpg", "jpeg", "gif", "bmp", "webp", "avif", "ico", "tif", "tiff", "heic", "heif", "psd", "xcf", "mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "mp4", "mkv", "webm", "avi", "mov", "wmv", "mpg", "mpeg", "zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", "ttf", "otf",
     ];
-    let p = std::path::Path::new(t.trim());
-    p.is_absolute() && (p.is_dir() || (p.is_file() && p.extension().is_some_and(|e| !RUNS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))))
+    real.is_file() && real.extension().is_some_and(|e| DOCS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
 }
 
 // ---------------------------------------------------------------- permissions
@@ -103,35 +122,61 @@ pub struct Perms {
     pub windows: bool,
     pub system: bool,
     pub keyboard: bool,
-    pub net: Vec<String>, // hosts `fetch` may reach
+    pub open: bool,              // folders, documents, Settings and shell pages
+    pub open_hosts: Vec<String>, // hosts whose pages `open` may show
+    pub net: Vec<String>,        // hosts `fetch` may reach
 }
 
-/// `// permissions: clipboard, windows, net:api.example.com other.org` from the head comment.
+/// `// permissions: clipboard, windows, open, open:example.com other.org, net:api.example.com` from the head comment.
 pub fn perms_of(src: &str) -> Perms {
     let mut p = Perms::default();
     let Some(line) = header(src, "permissions") else { return p };
-    let mut net = false;
+    let mut hosts = 0; // 1: bare hosts belong to net:, 2: to open:, until the next named permission
     for w in line.split([',', ' ']).map(str::trim).filter(|w| !w.is_empty()) {
         let w = w.to_ascii_lowercase();
         match w.split_once(':') {
             Some(("net", h)) => {
-                net = true;
+                hosts = 1;
                 if !h.is_empty() {
                     p.net.push(h.to_string());
                 }
             }
-            _ if w == "clipboard" => p.clipboard = true,
-            _ if w == "windows" => p.windows = true,
-            _ if w == "system" => p.system = true,
-            _ if w == "keyboard" => p.keyboard = true,
-            _ if net && w.contains('.') => p.net.push(w), // further hosts after net:
-            _ => net = false,
+            Some(("open", h)) => {
+                hosts = 2;
+                if !h.is_empty() {
+                    p.open_hosts.push(h.to_string());
+                }
+            }
+            _ if w == "clipboard" => (p.clipboard, hosts) = (true, 0),
+            _ if w == "windows" => (p.windows, hosts) = (true, 0),
+            _ if w == "system" => (p.system, hosts) = (true, 0),
+            _ if w == "keyboard" => (p.keyboard, hosts) = (true, 0),
+            _ if w == "open" => (p.open, hosts) = (true, 0),
+            _ if hosts == 1 && w.contains('.') => p.net.push(w),
+            _ if hosts == 2 && w.contains('.') => p.open_hosts.push(w),
+            _ => hosts = 0,
         }
     }
     p
 }
 
 impl Perms {
+    /// May this mod open `t`? Opening needs a declared permission: a web page only on a host declared in
+    /// `open:host` (or a `net:` host, once opening itself is declared), anything local only with the bare
+    /// `open`. Ungated, open() was an exfiltration channel around the net: allowlist: a mod with clipboard
+    /// or windows permission could leak what it read through a URL (A4-01).
+    pub fn may_open(&self, t: &str) -> bool {
+        if !may_open(t) {
+            return false;
+        }
+        let l = t.trim().to_ascii_lowercase();
+        if l.starts_with("https://") || l.starts_with("http://") {
+            let declared = self.open || !self.open_hosts.is_empty();
+            return declared && web_host(t).is_some_and(|h| self.open_hosts.contains(&h) || self.net.contains(&h));
+        }
+        self.open
+    }
+
     /// One line per permission, in words, for the store's install dialog.
     pub fn describe(&self) -> Vec<String> {
         let mut v = vec![];
@@ -147,10 +192,44 @@ impl Perms {
         if self.keyboard {
             v.push(t!("клавиатура: нажимать клавиши и печатать текст, сокращения", "keyboard: press keys and type text, text expansions", ja: "キーボード: キー入力と文字入力、テキスト展開", pt: "teclado: pressionar teclas e digitar texto, expansões", zh: "键盘：按键和输入文字、文本扩展", es: "teclado: pulsar teclas, escribir texto y expansiones de texto", de: "Tastatur: Tasten drücken und Text eingeben, Textkürzel", fr: "clavier : appuyer sur des touches, saisir du texte et développer du texte", tr: "klavye: tuşlara bas, yazı yaz, metin genişlet", tw: "鍵盤：按鍵與輸入文字、文字擴展", uk: "клавіатура: натискати клавіші та вводити текст, скорочення").to_string());
         }
+        if self.open {
+            v.push(t!("открывать: папки, документы и страницы настроек", "open: folders, documents and Settings pages", tw: "開啟：資料夾、文件與設定頁面").to_string());
+        }
+        if !self.open_hosts.is_empty() {
+            v.push(tf!("открывать страницы только на: {}", "open pages only on: {}", tw: "僅開啟以下網站的頁面：{}", self.open_hosts.join(", ")));
+        }
         if !self.net.is_empty() {
             v.push(tf!("сеть: только {}", "network: only {}", ja: "ネットワーク: {} のみ", pt: "rede: apenas {}", zh: "网络：仅 {}", es: "red: solo {}", de: "Netzwerk: nur {}", fr: "réseau : uniquement {}", tr: "ağ: yalnızca {}", tw: "網路：僅限 {}", uk: "мережа: лише {}", self.net.join(", ")));
         }
         v
+    }
+}
+
+/// One mod's open()/say() budget: at most 10 of each per rolling minute, shared by every block of the mod.
+/// A timer or event loop must not stack modal boxes or browser windows without bound (A4-02); the excess
+/// is dropped, not queued.
+#[derive(Default)]
+pub struct Pace {
+    open: std::sync::Mutex<Vec<std::time::Instant>>,
+    say: std::sync::Mutex<Vec<std::time::Instant>>,
+}
+
+impl Pace {
+    pub fn allow_open(&self) -> bool {
+        Self::allow(&self.open)
+    }
+    pub fn allow_say(&self) -> bool {
+        Self::allow(&self.say)
+    }
+    fn allow(slot: &std::sync::Mutex<Vec<std::time::Instant>>) -> bool {
+        let now = std::time::Instant::now();
+        let mut hits = slot.lock().unwrap();
+        hits.retain(|t| now.duration_since(*t).as_secs() < 60);
+        if hits.len() >= 10 {
+            return false;
+        }
+        hits.push(now);
+        true
     }
 }
 
@@ -164,9 +243,18 @@ pub(super) fn need(ok: bool, perm: &str) -> Res<()> {
 
 /// The host of an https URL, lower case.
 pub(super) fn url_host(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("https://")?;
+    host_of(url.strip_prefix("https://")?)
+}
+
+/// The host of an http(s) URL, lower case. The scheme's case is ignored, as may_open ignores it.
+fn web_host(url: &str) -> Option<String> {
+    let lower = url.trim().to_ascii_lowercase();
+    host_of(lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://"))?)
+}
+
+fn host_of(rest: &str) -> Option<String> {
     let host = rest.split(['/', '?', '#']).next()?;
-    // no user@, \ or %xx: nothing curl could read differently than this does
+    // no user@, \ or %xx: nothing curl or the browser could read differently than this does
     let (host, port) = host.split_once(':').unwrap_or((host, ""));
     (!host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) && port.chars().all(|c| c.is_ascii_digit())).then(|| host.to_ascii_lowercase())
 }

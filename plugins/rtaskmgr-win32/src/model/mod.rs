@@ -178,8 +178,8 @@ pub fn exe_from_command(cmd: &str) -> Option<String> {
 mod tests {
     #[test]
     fn webview_processes_belong_to_their_app() {
-        let proc = |pid, ppid, name: &str| Proc {
-            pid, ppid, name: name.into(), exe: None, cpu: 0.0, avg: 0.0,
+        let proc = |pid, start: 0, ppid, name: &str| Proc {
+            pid, start: 0, ppid, name: name.into(), exe: None, cpu: 0.0, avg: 0.0,
             mem: 0, commit: 0, disk: 0.0, net: 0.0, gpu: 0.0,
             reasons: vec![], title: None, user: String::new(),
         };

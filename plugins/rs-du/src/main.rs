@@ -40,18 +40,6 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn wipe(p: &Path) {
-    if let Ok(rd) = fs::read_dir(p) {
-        for e in rd.flatten() {
-            let q = e.path();
-            let _ = match e.file_type() {
-                Ok(t) if t.is_dir() => fs::remove_dir_all(&q),
-                Ok(t) if std::os::windows::fs::FileTypeExt::is_symlink_dir(&t) => fs::remove_dir(&q), // the link, not its target
-                _ => fs::remove_file(&q),
-            }; // locked/in-use: skipped
-        }
-    }
-}
 
 fn scan_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<(char, usize, usize)> {
     let mut args = args.into_iter();
@@ -176,8 +164,11 @@ mod tests {
         fs::write(d.join("a/b/f"), [0u8; 100]).unwrap();
         fs::write(d.join("g"), [0u8; 50]).unwrap();
         assert_eq!(dir_size(&d), 150);
-        wipe(&d);
-        assert!(d.is_dir() && dir_size(&d) == 0 && fs::read_dir(&d).unwrap().count() == 0);
+        let cutoff = std::time::SystemTime::now();
+        fs::write(d.join("fresh"), [0u8; 5]).unwrap(); // written after the scan: must survive (A3-03)
+        clean::wipe(&d, cutoff, 0);
+        assert!(d.is_dir() && dir_size(&d) == 5 && d.join("fresh").exists());
+        fs::remove_file(d.join("fresh")).unwrap();
         fs::remove_dir(&d).unwrap();
     }
 

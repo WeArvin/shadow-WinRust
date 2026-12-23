@@ -45,10 +45,30 @@ pub(super) fn save_state(latest: Option<&str>, note: &str) {
 /// - No update -> wait 1 hour (even if internet drops mid-hour, finish the 1-hour timer).
 /// - Timer ends offline -> stop timer and wait for internet to come back, then check immediately.
 pub(crate) fn autoupdate_watch() -> Result<String, String> {
+    watch_loop(false)
+}
+
+/// `autoupdate watch --handoff`: the new WinRust.exe taking over from a watcher whose self was
+/// swapped under it (A1-02). Waits for the old watcher to release the watch lock and exit.
+pub(crate) fn autoupdate_watch_handoff() -> Result<String, String> {
+    watch_loop(true)
+}
+
+fn watch_loop(wait_for_lock: bool) -> Result<String, String> {
     if !autoupdate_enabled() {
         return Ok(t!("автообновление отключено", "autoupdate: disabled", ja: "自動更新: 無効", pt: "autoupdate: desativado", zh: "自动更新：已禁用", es: "autoupdate: desactivado", de: "autoupdate: deaktiviert", fr: "autoupdate : désactivé", tr: "autoupdate: devre dışı", tw: "自動更新：已停用", ko: "자동 업데이트: 사용 안 함", uk: "автооновлення: вимкнено").into());
     }
-    let Some(_lock) = WatchLock::acquire() else {
+    let mut lock = WatchLock::acquire();
+    if wait_for_lock {
+        for _ in 0..120 {
+            if lock.is_some() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(500));
+            lock = WatchLock::acquire();
+        }
+    }
+    let Some(_lock) = lock else {
         return Ok("autoupdate watch: already running".into());
     };
     const POLL_SECS: u64 = 15;
@@ -82,10 +102,10 @@ pub(crate) fn autoupdate_watch() -> Result<String, String> {
                 // Default matches upstream behavior: silent background apply when Auto-update is on.
                 let ver_before = tracked_version();
                 match autoupdate(None) {
-                    Ok(m) => {
+                    Ok(_m) => {
                         notified_ver = None;
                         let ver_after = tracked_version();
-                        if ver_after != ver_before || m.contains(".exe") {
+                        if ver_after != ver_before {
                             let stale = i18n::install::stale_components(&i18n::install::installed_components());
                             if !stale.is_empty() {
                                 notify_user_update(&ver_after);
@@ -95,6 +115,21 @@ pub(crate) fn autoupdate_watch() -> Result<String, String> {
                     Err(e) => {
                         log(&format!("autoupdate watch: {e}"));
                     }
+                }
+            }
+            // A1-02: a newer WinRust.exe is on disk than this image: hand the watch over to it
+            // (it waits for our lock) and exit, instead of running the old updater until reboot.
+            // The boot task alone would not relaunch us (boot trigger, IgnoreNew), so spawn first;
+            // if the spawn fails, keep watching with the old image rather than none.
+            if self_swapped_under_us() {
+                match Command::new(self_exe()).args(["autoupdate", "watch", "--handoff"])
+                    .creation_flags(0x0800_0000).stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+                    Ok(_) => {
+                        log("autoupdate watch: handing over to the updated WinRust.exe");
+                        return Ok("autoupdate watch: handed over to the updated WinRust.exe".into());
+                    }
+                    Err(e) => log(&format!("autoupdate watch: handoff spawn failed, keeping old watcher: {e}")),
                 }
             }
             phase = schedule::after_check();

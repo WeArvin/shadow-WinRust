@@ -1,7 +1,7 @@
 use crate::catalog::{BLOCK, DEF_PROCS, Group, HOSTS_BEGIN, WINGET_TASK, regs, services, upd_services};
 use crate::probe::{
     Val, defender_exclusions, defender_paths, has_winget, hosts_block, hosts_path, ps, psq,
-    read_hosts, reg_set, reg_val, run, start_mode, task_enabled, undo_path,
+    read_hosts, reg_set, reg_val, run, start_mode, strip_block, task_enabled, undo_path,
     updater_tasks, write_hosts,
 };
 use std::{
@@ -207,13 +207,20 @@ fn apply_dns(log: &mut Log) -> Result<u32, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("{}: {e}", path.display())), // unreadable is not empty: writing would wipe it
     };
-    if text.contains(HOSTS_BEGIN) {
+    let had_block = text.contains(HOSTS_BEGIN);
+    // Refresh our block instead of skipping it: domains removed from BLOCK (e.g. unityads)
+    // must actually leave the hosts file on re-apply, not stay blocked forever.
+    let base = strip_block(&text);
+    let new = format!("{}\r\n\r\n{}", base.trim_end_matches(['\r', '\n']), hosts_block());
+    let new = new.trim_start_matches(['\r', '\n']);
+    if had_block && new == text {
         println!("{}", t!("пропуск hosts: блок уже на месте", "skip   hosts: the block is already there", ja: "スキップ hosts: ブロックはすでにあります", pt: "ignorar hosts: o bloco já está lá", zh: "跳过   hosts：该区块已存在", es: "omite  hosts: el bloque ya está", de: "überspr. hosts: Der Block ist bereits vorhanden", fr: "ignoré   hosts : le blocage est déjà en place", tr: "atla   hosts: engelleme zaten var", tw: "略過   hosts：封鎖區塊已存在", uk: "пропуск hosts: блок уже на місці"));
         return Ok(0);
     }
-    log.line("hosts|block")?;
-    let new = format!("{}\r\n\r\n{}", text.trim_end_matches(['\r', '\n']), hosts_block());
-    let ok = write_hosts(&path, new.trim_start_matches(['\r', '\n'])).is_ok();
+    if !had_block {
+        log.line("hosts|block")?;
+    }
+    let ok = write_hosts(&path, new).is_ok();
     let _ = run("ipconfig.exe", &["/flushdns"]);
     println!("{}", tf!("{0}  hosts: заблокировано доменов: {1}", "{0}  hosts: {1} domains blocked", ja: "{0}  hosts: {1} 個のドメインをブロックしました", pt: "{0}  hosts: {1} domínios bloqueados", zh: "{0}  hosts：已拦截 {1} 个域名", es: "{0}  hosts: {1} dominios bloqueados", de: "{0}  hosts: {1} Domains blockiert", fr: "{0}  hosts : {1} domaines bloqués", tr: "{0}  hosts: {1} alan adı engellendi", tw: "{0}  hosts：已封鎖 {1} 個網域", uk: "{0}  hosts: заблоковано доменів: {1}", done(ok), BLOCK.len()));
     Ok(!ok as u32)

@@ -1,6 +1,6 @@
 use super::*;
-use super::volume::{copy_file, io_threads, long_path};
-use super::walk::{Entry, folder_link_in, free_name_beside, is_folder_link, path_inside, walk_in};
+use super::volume::{copy_file, io_threads, long_path, mtime_tolerance};
+use super::walk::{Entry, folder_link_in, free_name_beside, is_folder_link, link_list, path_inside, walk_reporting};
 use std::{fs, path::{Path, PathBuf}, sync::{Mutex, atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}}};
 use winrust_common::{t, tf};
 
@@ -9,6 +9,10 @@ use winrust_common::{t, tf};
 #[derive(Debug)]
 pub(super) enum Copied {
     Done(Vec<(PathBuf, PathBuf)>),
+    /// Copied, but folder links/junctions were left out (A2-04): the pairs are undoable as a copy,
+    /// and the warning must be shown instead of plain success. A move never returns this: it
+    /// refuses to delete the source when links were skipped.
+    DoneSkipping(Vec<(PathBuf, PathBuf)>, String),
     Cancelled,
     /// A move cancelled after the copy finished: `moved` items were already removed from the source and stay at the
     /// destination; every other item is still at its source and its destination copy was removed again.
@@ -47,15 +51,48 @@ pub(super) fn remove_entry(p: &Path, dir: bool) -> std::io::Result<()> {
     })
 }
 
-/// The source no longer matches its copy (which kept its time): another size, or written to since. FAT rounds times to 2 s.
+/// The source no longer matches its copy, so a move must not delete it (A2-02): another size, a
+/// modification time the copy does not carry (exact, bar the destination filesystem's own rounding),
+/// or different contents. The content comparison is what catches a same-size in-place rewrite during
+/// the copy and a torn read of a file being written; it reads both files once more, which is the
+/// price of deleting the only other copy. Anything unreadable counts as changed: keep the source.
 pub(super) fn changed_since_copy(src: &Path, copy: &Path) -> bool {
     let Ok(a) = fs::metadata(src) else { return false };
     let Ok(b) = fs::metadata(copy) else { return true };
+    if a.len() != b.len() {
+        return true;
+    }
     let apart = match (a.modified(), b.modified()) {
         (Ok(x), Ok(y)) => x.duration_since(y).unwrap_or_else(|e| e.duration()),
-        _ => Default::default(),
+        _ => return true, // no times to compare: do not guess
     };
-    a.len() != b.len() || apart > std::time::Duration::from_secs(2)
+    apart > mtime_tolerance(copy) || !same_content(src, copy)
+}
+
+/// Byte-for-byte equality of two files of (already checked) equal size; false on any read error.
+fn same_content(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else { return false };
+    // Fill each buffer before comparing: a short read (a network volume) is not a difference.
+    fn fill(f: &mut fs::File, buf: &mut [u8]) -> Option<usize> {
+        let mut n = 0;
+        while n < buf.len() {
+            match f.read(&mut buf[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(_) => return None,
+            }
+        }
+        Some(n)
+    }
+    let (mut ba, mut bb) = ([0u8; 64 << 10], [0u8; 64 << 10]);
+    loop {
+        match (fill(&mut fa, &mut ba), fill(&mut fb, &mut bb)) {
+            (Some(0), Some(0)) => return true,
+            (Some(na), Some(nb)) if na == nb && ba[..na] == bb[..nb] => {}
+            _ => return false,
+        }
+    }
 }
 
 /// Removes from the source what was copied to `dst`; what could not be removed goes into `left`.
@@ -108,6 +145,7 @@ pub(super) fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progr
     let mutated = AtomicBool::new(false);
     let result = (|| -> Result<Copied, String> {
     let mut entries = vec![];
+    let mut skipped_links = Vec::new();
     let mut tops = Vec::new();
     let mut taken = std::collections::HashSet::new();
     if then_delete {
@@ -124,7 +162,7 @@ pub(super) fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progr
         let name = src.file_name().ok_or_else(|| format!("{}: no name", src.display()))?.to_string_lossy().into_owned();
         let top = free_name_beside(to, &name, src.is_dir(), &mut taken);
         tops.push((src.clone(), top.clone()));
-        walk_in(src, PathBuf::from(top.file_name().unwrap()), &mut entries, Some(&p.cancel), false).map_err(|e| format!("{}: {e}", src.display()))?;
+        walk_reporting(src, PathBuf::from(top.file_name().unwrap()), &mut entries, Some(&p.cancel), &mut skipped_links).map_err(|e| format!("{}: {e}", src.display()))?;
         if !p.wait() { return Ok(Copied::Cancelled); }
     }
     p.total_files.store(entries.iter().filter(|e| e.2.is_some()).count() as u64, Relaxed);
@@ -194,8 +232,15 @@ pub(super) fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progr
             rollback_tops(&tops);
             return Ok(Copied::Cancelled);
         }
-        if let Some(l) = entries.iter().filter(|e| e.2.is_none()).find_map(|e| folder_link_in(&e.0)).or_else(|| from.iter().find(|s| is_folder_link(s)).cloned()) {
-            return Err(tf!("Скопировано, но ссылки на папки не переносятся: {}", "Copied, but folder links are not moved: {}", ja: "コピーしましたが、フォルダー リンクは移動されません: {}", pt: "Copiado, mas links de pasta não são movidos: {}", zh: "已复制，但文件夹链接不会移动：{}", es: "Copiado, pero los vínculos a carpetas no se mueven: {}", de: "Kopiert, aber Ordnerverknüpfungen werden nicht verschoben: {}", fr: "Copié, mais les liens de dossier ne sont pas déplacés : {}", tr: "Kopyalandı, ancak klasör bağlantıları taşınmaz: {}", tw: "已複製，但資料夾連結不會移動：{}", uk: "Скопійовано, але посилання на теки не переносяться: {}", l.display()) + t!("\nИз источника ничего не удалено.", "\nNothing was deleted from the source.", ja: "\nコピー元からは何も削除されていません。", pt: "\nNada foi excluído da origem.", zh: "\n源位置未删除任何内容。", es: "\nNo se eliminó nada del origen.", de: "\nAus der Quelle wurde nichts gelöscht.", fr: "\nRien n’a été supprimé de la source.", tr: "\nKaynaktan hiçbir şey silinmedi.", tw: "\n來源未刪除任何項目。", uk: "\nІз джерела нічого не видалено."));
+        // Folder links found by the walk, plus any that appeared while copying: a move that left
+        // one behind must not delete the source and call the incomplete copy the whole thing.
+        if skipped_links.is_empty() {
+            if let Some(l) = entries.iter().filter(|e| e.2.is_none()).find_map(|e| folder_link_in(&e.0)).or_else(|| from.iter().find(|s| is_folder_link(s)).cloned()) {
+                skipped_links.push(l);
+            }
+        }
+        if !skipped_links.is_empty() {
+            return Err(tf!("Скопировано, но ссылки на папки не переносятся ({}):\n{}", "Copied, but {} folder link(s) are not moved:\n{}", ja: "コピーしましたが、{} 件のフォルダー リンクは移動されません:\n{}", pt: "Copiado, mas {} link(s) de pasta não são movidos:\n{}", zh: "已复制，但 {} 个文件夹链接不会移动：\n{}", es: "Copiado, pero {} vínculo(s) a carpetas no se mueven:\n{}", de: "Kopiert, aber {} Ordnerverknüpfung(en) werden nicht verschoben:\n{}", fr: "Copié, mais {} lien(s) de dossier ne sont pas déplacés :\n{}", tr: "Kopyalandı, ancak {} klasör bağlantısı taşınmaz:\n{}", tw: "已複製，但 {} 個資料夾連結不會移動：\n{}", uk: "Скопійовано, але посилання на теки не переносяться ({}):\n{}", skipped_links.len(), link_list(&skipped_links)) + t!("\nИз источника ничего не удалено.", "\nNothing was deleted from the source.", ja: "\nコピー元からは何も削除されていません。", pt: "\nNada foi excluído da origem.", zh: "\n源位置未删除任何内容。", es: "\nNo se eliminó nada del origen.", de: "\nAus der Quelle wurde nichts gelöscht.", fr: "\nRien n’a été supprimé de la source.", tr: "\nKaynaktan hiçbir şey silinmedi.", tw: "\n來源未刪除任何項目。", uk: "\nІз джерела нічого не видалено."));
         }
     }
     // hidden / system / read-only marks of the folders (files keep theirs through CopyFileExW)
@@ -216,6 +261,10 @@ pub(super) fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progr
             }
         }
         return finish_move(&tops, &entries, p);
+    }
+    if !skipped_links.is_empty() {
+        let warning = tf!("Скопировано, но ссылки на папки не скопированы ({}):\n{}\nКопия неполная: содержимое целей ссылок не скопировано.", "Copied, but {} folder link(s) were not copied:\n{}\nThe copy is incomplete: the link targets' contents were not copied.", ja: "コピーしましたが、{} 件のフォルダー リンクはコピーされませんでした:\n{}\nコピーは不完全です。リンク先の内容はコピーされていません。", pt: "Copiado, mas {} link(s) de pasta não foram copiados:\n{}\nA cópia está incompleta: o conteúdo dos destinos dos links não foi copiado.", zh: "已复制，但 {} 个文件夹链接未复制：\n{}\n副本不完整：链接目标的内容未复制。", es: "Copiado, pero {} vínculo(s) a carpetas no se copiaron:\n{}\nLa copia está incompleta: el contenido de los destinos no se copió.", de: "Kopiert, aber {} Ordnerverknüpfung(en) wurden nicht kopiert:\n{}\nDie Kopie ist unvollständig: die Inhalte der Linkziele wurden nicht kopiert.", fr: "Copié, mais {} lien(s) de dossier n’ont pas été copiés :\n{}\nLa copie est incomplète : le contenu des cibles n’a pas été copié.", tr: "Kopyalandı, ancak {} klasör bağlantısı kopyalanmadı:\n{}\nKopya eksik: bağlantı hedeflerinin içeriği kopyalanmadı.", tw: "已複製，但 {} 個資料夾連結未複製：\n{}\n副本不完整：連結目標的內容未複製。", uk: "Скопійовано, але посилання на теки не скопійовано ({}):\n{}\nКопія неповна: вміст цілей посилань не скопійовано.", skipped_links.len(), link_list(&skipped_links));
+        return Ok(Copied::DoneSkipping(tops, warning));
     }
     Ok(Copied::Done(tops))
     })();

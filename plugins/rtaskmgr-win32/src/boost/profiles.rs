@@ -108,28 +108,52 @@ pub(super) fn active_profile() -> Option<Id> {
     read_profile().map(|p| p.0)
 }
 
-/// Все процессы: (PID, имя в нижнем регистре, путь к exe).
-pub(super) fn processes() -> Vec<(u32, String, Option<String>)> {
+/// A running process with its identity, so a profile acts on the process it saw,
+/// not on whoever owns the PID later (A3-22/A3-25).
+pub(super) struct Found {
+    pub id: sys::ProcId,
+    pub name: String, // lower case
+}
+
+pub(super) fn processes() -> Vec<Found> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let Ok(mut s) = System::new() else { return vec![] };
     s.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_exe(UpdateKind::Always));
-    s.processes().iter().map(|(pid, p)| (pid.as_u32(), p.name().to_string_lossy().to_lowercase(), p.exe().map(|e| e.display().to_string()))).collect()
+    s.processes().iter().map(|(pid, p)| {
+        let name = p.name().to_string_lossy().to_lowercase();
+        Found {
+            id: sys::ProcId { pid: pid.as_u32(), start: p.start_time(), name: name.clone(), exe: p.exe().map(|e| e.display().to_string()) },
+            name,
+        }
+    }).collect()
 }
 
-pub(super) fn profile_on(id: Id, donors: &[u32]) -> Result<String, String> {
+/// Only this session's, this user's, unprotected processes may be closed by a profile:
+/// another logged-in user's OneDrive/Teams/Steam, and sshd/Tailscale/Unity/Bee in any
+/// session, are never touched (A3-25).
+fn ours(id: &sys::ProcId) -> bool {
+    !sys::is_protected(&id.name)
+        && sys::session_of(id.pid).is_some_and(|s| Some(s) == sys::own_session())
+        && sys::same_user(id)
+}
+
+pub(super) fn profile_on(id: Id, donors: &[sys::ProcId]) -> Result<String, String> {
     if active_profile().is_some() {
         profile_off(donors)?;
     }
     let (svcs, procs) = if id == Id::Game { (GAME_SVCS, GAME_PROCS) } else { (WORK_SVCS, WORK_PROCS) };
     let running: Vec<String> = sys::services().into_iter().filter(|s| s.running).map(|s| s.name).collect();
     let svcs: Vec<&str> = svcs.iter().copied().filter(|s| running.iter().any(|r| r.eq_ignore_ascii_case(s))).collect();
-    // (pid, команда для запуска обратно)
-    let targets: Vec<(u32, Option<String>)> = processes()
+    // (identity, команда для запуска обратно); only our session/user, never protected
+    let targets: Vec<(sys::ProcId, Option<String>)> = processes()
         .into_iter()
-        .filter_map(|(pid, name, exe)| {
-            let (_, again) = procs.iter().find(|p| p.0 == name)?;
-            let cmd = again.zip(exe).map(|(args, exe)| if args.is_empty() { format!("\"{exe}\"") } else { format!("\"{exe}\" {args}") });
-            Some((pid, cmd))
+        .filter_map(|f| {
+            let (_, again) = procs.iter().find(|p| p.0 == f.name)?;
+            if !ours(&f.id) {
+                return None;
+            }
+            let cmd = again.zip(f.id.exe.clone()).map(|(args, exe)| if args.is_empty() { format!("\"{exe}\"") } else { format!("\"{exe}\" {args}") });
+            Some((f.id, cmd))
         })
         .collect();
     let add = |runs: &mut Vec<String>, cmd: &String| {
@@ -142,10 +166,14 @@ pub(super) fn profile_on(id: Id, donors: &[u32]) -> Result<String, String> {
     targets.iter().filter_map(|t| t.1.as_ref()).for_each(|c| add(&mut runs, c));
     write_profile(&profile_text(id, &svcs, &runs))?;
     let stopped: Vec<&str> = svcs.into_iter().filter(|s| sys::service_ctl(s, false).is_ok()).collect();
+    // Graceful close first (unsaved state gets its chance), kill only what is still
+    // the same process afterwards.
+    let alive_before: Vec<bool> = targets.iter().map(|(id, _)| sys::alive(id)).collect();
+    sys::close_gracefully(&targets.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), 2000);
     let mut closed = 0;
     runs.clear();
-    for (pid, cmd) in &targets {
-        if sys::kill(*pid) {
+    for ((id, cmd), was_alive) in targets.iter().zip(&alive_before) {
+        if *was_alive && (sys::kill_id(id) || !sys::alive(id)) {
             closed += 1;
             if let Some(c) = cmd {
                 add(&mut runs, c);
@@ -157,7 +185,7 @@ pub(super) fn profile_on(id: Id, donors: &[u32]) -> Result<String, String> {
     Ok(tf!("остановлено служб: {stopped}, закрыто процессов: {closed}", "{stopped} services stopped, {closed} processes closed", ja: "{stopped} 個のサービスを停止、{closed} 個のプロセスを終了しました", pt: "{stopped} serviços parados, {closed} processos fechados", zh: "已停止 {stopped} 个服务，关闭 {closed} 个进程", es: "{stopped} servicios detenidos, {closed} procesos cerrados", de: "{stopped} Dienste beendet, {closed} Prozesse geschlossen", fr: "{stopped} services arrêtés, {closed} processus fermés", tr: "{stopped} hizmet durduruldu, {closed} işlem kapatıldı", tw: "已停止 {stopped} 項服務，關閉 {closed} 個處理程序", uk: "зупинено служб: {stopped}, закрито процесів: {closed}"))
 }
 
-pub(super) fn profile_off(donors: &[u32]) -> Result<String, String> {
+pub(super) fn profile_off(donors: &[sys::ProcId]) -> Result<String, String> {
     let f = profile_file();
     let Some((_, svcs, runs)) = read_profile() else {
         return Ok(t!("профиль не был включён", "no profile was on", ja: "オンのプロファイルはありませんでした", pt: "nenhum perfil estava ligado", zh: "当时没有启用任何配置", es: "no había ningún perfil activo", de: "kein Profil war aktiv", fr: "aucun profil n’était activé", tr: "açık profil yoktu", tw: "目前未啟用任何設定檔", uk: "жоден профіль не був увімкнений").into());
@@ -167,9 +195,12 @@ pub(super) fn profile_off(donors: &[u32]) -> Result<String, String> {
     for r in &runs {
         if sys::run_unelevated(donors, r) {
             launched += 1;
-        } else if let Some(exe) = r.strip_prefix('"').and_then(|x| x.split('"').next()) {
-            // без донора: программа запускается с обычными правами, но без аргументов
-            launched += winrust_common::launch::program(exe) as usize;
+        } else if !sys::is_admin() {
+            if let Some(exe) = r.strip_prefix('"').and_then(|x| x.split('"').next()) {
+                // без донора и без повышения: программа запускается с обычными правами, но без аргументов.
+                // From an elevated process there is no fallback: the app must not come back as admin.
+                launched += winrust_common::launch::program(exe) as usize;
+            }
         }
     }
     fs::remove_file(&f).map_err(|e| e.to_string())?;

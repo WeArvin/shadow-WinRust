@@ -15,8 +15,11 @@ pub(crate) fn prog_dir() -> PathBuf {
 /// defaults where it saved nothing.
 pub(crate) fn journal() -> Result<Journal, String> {
     let j = Journal::open("rust-search", || {
-        if run("reg", &["query", STATE]).is_err() && !prog_dir().join("rs.exe").is_file() {
-            return vec![]; // never installed
+        if run("reg", &["query", STATE]).is_err() {
+            // Never installed, or a retry after the journal was already replayed and deleted (A1-05):
+            // inventing legacy defaults here would force WSearch/SearchboxTaskbarMode to assumed values
+            // and delete a SearchHost Debugger somebody else set since. Nothing recorded, nothing undone.
+            return vec![];
         }
         let ws = svc_mode(reg_dword(STATE, "WSearchStart"), reg_dword(STATE, "WSearchDelayed")).unwrap_or("delayed-auto");
         let sb = reg_dword(STATE, "SearchboxMode").unwrap_or(2);
@@ -66,21 +69,34 @@ pub(crate) fn install() -> Result<(), String> {
 }
 
 pub(crate) fn uninstall() -> Result<(), String> {
-    // Restore Windows Search before removing the launcher. An error leaves the plugin available for a retry.
-    journal()?.undo()?;
+    // A1-05: the SYSTEM indexers go first and the journal is replayed (and deleted) LAST. The old
+    // order deleted the journal first; a failure after that made a retry recreate assumed legacy
+    // defaults and restore wrong values. Any error here leaves the journal for an exact retry.
+    // Run the unpacked copy: an exe cannot delete itself, so the installed one would leave its folder behind.
+    with_payload(&["rs.exe"], |src| run(src.join("rs.exe").to_str().unwrap(), &["--uninstall"]))?;
+    if crate::task::any_prefix("rs-search") {
+        return Err(t!("задачи rs-search остались после rs --uninstall", "rs-search tasks remained after rs --uninstall", tw: "rs --uninstall 後仍有 rs-search 工作殘留").into());
+    }
     let _ = run("taskkill", &["/f", "/im", "rs-launcher.exe"]);
     let _ = run("reg", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "rs-launcher", "/f"]);
     let _ = crate::task::delete("rs-launcher");
-    let k = svc_key("WSearch");
-    if svc_mode(reg_dword(&k, "Start"), reg_dword(&k, "DelayedAutostart")).is_some_and(|m| m.ends_with("auto")) {
-        let _ = run("sc.exe", &["start", "WSearch"]);
+    if crate::task::exists("rs-launcher") {
+        return Err(t!("задача rs-launcher не удалена", "the rs-launcher task was not deleted", tw: "rs-launcher 工作未被刪除").into());
     }
-    // run the unpacked copy: an exe cannot delete itself, so the installed one would leave its folder behind
-    let files = with_payload(&["rs.exe"], |src| run(src.join("rs.exe").to_str().unwrap(), &["--uninstall"]));
-    let _ = fs::remove_dir_all(prog_dir());
+    // A1-04: a folder that stays (a running indexer holds rs.exe) is a partial removal, not success
+    match fs::remove_dir_all(prog_dir()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", prog_dir().display())),
+    }
     // what the text search remembered about the user's files (the registry backups next to it stay)
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let _ = fs::remove_file(std::path::Path::new(&local).join(r"rs-search\content.bin"));
     }
-    files
+    journal()?.undo()?; // restores WSearch/SearchHost/searchbox and deletes the journal, last
+    let k = svc_key("WSearch");
+    if svc_mode(reg_dword(&k, "Start"), reg_dword(&k, "DelayedAutostart")).is_some_and(|m| m.ends_with("auto")) {
+        let _ = run("sc.exe", &["start", "WSearch"]);
+    }
+    Ok(())
 }
