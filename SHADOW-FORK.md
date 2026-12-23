@@ -126,3 +126,9 @@ there and no Rust toolchain was available, so **nothing here is proven until the
 shadow-build CI run compiles, lints and tests it on Windows**. New regression
 tests were added for every fix area for that CI run. Live behaviour on this PC
 is verified only at install time, step by step, with rollback ready.
+
+CI note: the fork's phase-1 verification runs through the upstream `build`
+workflow on the pull request into this fork's `main` (the separate
+shadow-build workflow file could not be pushed by the GitHub App, which
+lacks workflows permission). Merging that PR produces the installer artifact
+from the `main` push.
