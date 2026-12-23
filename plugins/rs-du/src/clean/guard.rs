@@ -194,7 +194,7 @@ fn deletable(m: &fs::Metadata, cutoff: SystemTime, min_age_days: u64) -> bool {
 }
 
 fn born_before(m: &fs::Metadata, cutoff: SystemTime) -> bool {
-    m.created().map_or(false, |t| t <= cutoff)
+    m.created().is_ok_and(|t| t <= cutoff)
 }
 
 /// Bytes `wipe` would actually remove, so the list never promises fresh files it will keep.

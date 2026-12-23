@@ -14,8 +14,12 @@ mod process;
 
 pub use diag::{Spi, cpu_times_each, core_load, dpc_share, fold_cpu_times, hung_windows, totals, window_titles};
 pub use launch::{is_admin, relaunch_as_admin, run_elevated_task, run_task, run_unelevated, start_real_taskmgr, taskmgr_args};
-pub use identity::{CRITICAL, ProcId, alive, close_gracefully, identity_of, is_critical, is_protected, own_session, same_user, session_of};
-pub use process::{PRIORITIES, ensure_priority_id, kill_id, priority_name, process_user, set_affinity_id, set_efficiency_id, set_priority, set_priority_id, suspend_id};
+pub use identity::{CRITICAL, ProcId, alive, close_gracefully, is_critical, is_protected, own_session, same_user, session_of};
+#[cfg(test)]
+pub use identity::identity_of;
+pub use process::{PRIORITIES, ensure_priority_id, kill_id, priority_name, process_user, set_affinity_id, set_efficiency_id, set_priority_id, suspend_id};
+#[cfg(test)]
+pub use process::set_priority;
 
 pub(super) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()

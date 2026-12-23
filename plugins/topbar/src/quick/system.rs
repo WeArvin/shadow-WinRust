@@ -26,7 +26,7 @@ pub fn energy_saver() -> bool {
 
 fn set_overlay(g: GUID) -> bool {
     match powrprof(b"PowerSetActiveOverlayScheme\0") {
-        Some(f) => unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(GUID) -> u32>(f)(g) } == 0,
+        Some(f) => (unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(GUID) -> u32>(f)(g) }) == 0,
         None => false,
     }
 }

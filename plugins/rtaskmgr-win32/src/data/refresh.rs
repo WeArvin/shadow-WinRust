@@ -252,7 +252,7 @@ impl Data {
 
         // ---- правила ----
         let notes = self.apply_rules(step);
-        self.rule_cnt.retain(|(_, pid), _| cur.contains_key(pid));
+        self.rule_cnt.retain(|(_, pid, start), _| cur.contains_key(&(*pid, *start)));
 
         // ---- история: одна запись в минуту ----
         if !first {

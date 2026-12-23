@@ -95,6 +95,7 @@ pub(super) fn folder_link_in(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Everything under `src`, folders before their contents. Links and junctions to folders are not followed (no loops).
+#[cfg(test)]
 pub(super) fn walk(src: &Path, rel: PathBuf, out: &mut Vec<Entry>) -> std::io::Result<()> {
     walk_in(src, rel, out, None, false)
 }
@@ -130,7 +131,7 @@ fn walk_core(src: &Path, rel: PathBuf, out: &mut Vec<Entry>, stop: Option<&Atomi
         }
     } else if md.file_type().is_symlink() && fs::metadata(src).is_ok_and(|m| m.is_dir()) {
         // a directory link: never entered, and never silently dropped either
-        if let Some(skipped) = skipped.as_deref_mut() {
+        if let Some(skipped) = skipped {
             skipped.push(src.to_path_buf());
         }
     } else {

@@ -3,11 +3,12 @@
 //! something else. Every action therefore carries (pid, creation time, image) captured
 //! from the snapshot and re-verifies all three through the opened handle before acting.
 use std::ptr::null_mut;
+use winapi::shared::minwindef::FILETIME;
 use winapi::um::{
     handleapi::CloseHandle,
     processthreadsapi::{GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, ProcessIdToSessionId},
     winbase::QueryFullProcessImageNameW,
-    winnt::{FILETIME, HANDLE, PROCESS_QUERY_LIMITED_INFORMATION},
+    winnt::{HANDLE, PROCESS_QUERY_LIMITED_INFORMATION},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +100,7 @@ pub(super) fn verified<T>(id: &ProcId, access: u32, f: impl FnOnce(HANDLE) -> T)
 }
 
 /// The identity of whatever runs under `pid` right now (for fresh snapshots/tests).
+#[cfg(test)]
 pub fn identity_of(pid: u32) -> Option<ProcId> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);

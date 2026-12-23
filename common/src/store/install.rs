@@ -146,7 +146,7 @@ pub fn extract_zip(data: &[u8], dir: &std::path::Path) -> Result<(), String> {
     let mut entries: Vec<(usize, std::path::PathBuf, bool)> = Vec::new();
     for i in 0..archive.len() {
         let file = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = file.name().unwrap_or("");
+        let name = file.name().unwrap_or_default();
         let Some(rel) = file.enclosed_name() else {
             return Err(format!("zip entry {name:?} escapes the install folder"));
         };

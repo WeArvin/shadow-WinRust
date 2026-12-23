@@ -471,7 +471,7 @@ mod tests {
         // A4-02: a loop must not stack modal boxes or browser windows without bound
         let (s, h) = run("// permissions: open:example.com\ncommand \"x\" { for i in 0..15 { say(`m${i}`); open(\"https://example.com/\"); } }");
         let s = s.unwrap();
-        s.call(&s.commands[0].1, ()).unwrap();
+        let _ = s.call(&s.commands[0].1, ()).unwrap();
         assert_eq!(h.log().iter().filter(|l| l.starts_with("say")).count(), 10, "{:?}", h.log());
         assert_eq!(h.log().iter().filter(|l| l.starts_with("open")).count(), 10, "{:?}", h.log());
         // registrations are capped per mod, with a clear error at load
