@@ -176,9 +176,23 @@ clippy/CI practice), then fixes, all with regression tests:
   is signature verification only. Re-check if target flags ever change.
 
 Still deferred, avoided by the safe profile: A1-10 multi-user installer
-blindness, A2-08 shell overlay supervision, A3-12 hardlink indexing, the
+blindness, A2-08 shell overlay supervision, the
 medium/low tail, blanket pedantic/unwrap lints (328 unwraps, 1,775 unsafe
 blocks with 4 SAFETY comments — ratchet per touched crate, not big-bang), and
 `overflow-checks` in release (panic=abort makes it a crash-risk tradeoff to
 measure first). Do not install mods from untrusted sources and keep the
-shell/search replacements off this PC until those land.
+shell replacement off this PC until those land.
+
+## Search + task manager round (2026-12-24)
+
+- **A3-12** hardlink indexing fixed: the MFT parser keeps every `$FILE_NAME`
+  of a record (DOS 8.3 aliases dropped), the search index stores extra link
+  names as their own searchable paths (snapshot format v2; v1 snapshots are
+  rebuilt), the initial scan reads the raw MFT so all links are indexed, and
+  the USN tail follows `HARD_LINK_CHANGE` (reconciling the record's names
+  from its MFT record) and `RENAME_OLD_NAME` (one name removed, other links
+  stay). Regression tests cover multi-link search, rename/delete of one link,
+  promotion, snapshot roundtrip and reconcile.
+- Lag fix: `rust-settings` and `winrust-common` now build with
+  `opt-level = 3` like topbar (software GDI/GDI+ redraws whole windows per
+  animation frame; size optimisation was the wrong trade there).

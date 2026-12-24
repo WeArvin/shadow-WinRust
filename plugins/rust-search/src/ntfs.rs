@@ -40,7 +40,26 @@ pub(crate) fn records(b: &[u8], mut f: impl FnMut(u64, u64, u32, String)) {
     }
 }
 
-pub(crate) fn scan(h: HANDLE) -> Result<Index, String> {
+/// Initial index. The raw MFT carries every $FILE_NAME, so every hard link is indexed under its
+/// own path (A3-12); FSCTL_ENUM_USN_DATA returns one name per record and is only the fallback.
+pub(crate) fn scan(drive: char, h: HANDLE) -> Result<Index, String> {
+    if let Ok(recs) = winrust_common::mft::scan(drive) {
+        let mut idx = Index::new();
+        for (id, r) in &recs {
+            if *id == winrust_common::mft::ROOT {
+                continue; // children point at the root; the root itself is not a search result
+            }
+            for (parent, name) in &r.names {
+                idx.insert(u64::from(*id), u64::from(*parent), name);
+            }
+        }
+        idx.shrink();
+        return Ok(idx);
+    }
+    scan_enum(h)
+}
+
+fn scan_enum(h: HANDLE) -> Result<Index, String> {
     let mut idx = Index::new();
     let mut med = MFT_ENUM_DATA_V0 { StartFileReferenceNumber: 0, LowUsn: 0, HighUsn: i64::MAX };
     let mut buf = vec![0u8; 1 << 20];
@@ -111,7 +130,10 @@ pub(crate) fn tail(drive: char, sh: &Mutex<Shared>) {
         Ok(h) => h,
         Err(e) => return eprintln!("{e}"),
     };
-    let mask = USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE | USN_REASON_RENAME_NEW_NAME;
+    // HARD_LINK_CHANGE and RENAME_OLD_NAME included: without them a new link name never appears,
+    // a removed one stays stale, and renaming one link loses the others (A3-12).
+    let mask = USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE | USN_REASON_RENAME_NEW_NAME
+        | USN_REASON_RENAME_OLD_NAME | USN_REASON_HARD_LINK_CHANGE;
     let mut buf = vec![0u8; 1 << 16];
     let (jid, mut usn) = {
         let g = sh.lock().unwrap();
@@ -132,16 +154,57 @@ pub(crate) fn tail(drive: char, sh: &Mutex<Shared>) {
         usn = i64::from_le_bytes(b[..8].try_into().unwrap());
         let mut g = sh.lock().unwrap();
         if b.len() > 8 {
+            let mut reconcile: Vec<u64> = Vec::new();
             records(b, |frn, parent, reason, name| {
-                if reason & USN_REASON_FILE_DELETE != 0 {
-                    g.idx.remove(frn);
+                if reason & USN_REASON_HARD_LINK_CHANGE != 0 {
+                    // the journal does not say whether a link was added or removed: re-read the record
+                    if !reconcile.contains(&frn) {
+                        reconcile.push(frn);
+                    }
+                } else if reason & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME) != 0 {
+                    g.idx.remove_name(frn, parent, &name); // one name goes, other links stay
                 } else {
                     g.idx.insert(frn, parent, &name);
                 }
             });
+            for frn in reconcile {
+                // unreadable right now: the next rebuild reconciles it
+                if let Some(names) = record_names(h, frn) {
+                    g.idx.set_names(frn, &names);
+                }
+            }
             g.dirty = true;
         }
         g.usn = usn;
+    }
+}
+
+
+/// Every current name of one record, straight from its MFT record. None when it cannot be read
+/// or parsed; Some(empty) when the record is no longer in use.
+fn record_names(h: HANDLE, frn: u64) -> Option<Vec<(u32, String)>> {
+    let mut vd: NTFS_VOLUME_DATA_BUFFER = unsafe { std::mem::zeroed() };
+    let mut n = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(h, FSCTL_GET_NTFS_VOLUME_DATA, ptr::null(), 0, &mut vd as *mut _ as _, size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32, &mut n, ptr::null_mut())
+    };
+    let rs = vd.BytesPerFileRecordSegment as usize;
+    if ok == 0 || !matches!(rs, 512 | 1024 | 2048 | 4096) {
+        return None;
+    }
+    let mut out = vec![0u8; 12 + rs];
+    let inp = NTFS_FILE_RECORD_INPUT_BUFFER { FileReferenceNumber: (frn & REC_MASK) as i64 };
+    let ok = unsafe {
+        DeviceIoControl(h, FSCTL_GET_NTFS_FILE_RECORD, &inp as *const _ as _, size_of::<NTFS_FILE_RECORD_INPUT_BUFFER>() as u32, out.as_mut_ptr() as _, out.len() as u32, &mut n, ptr::null_mut())
+    };
+    if ok == 0 {
+        return None;
+    }
+    // the ioctl hands back the record with fixups already undone
+    let mut rec = out[12..12 + rs].to_vec();
+    match winrust_common::mft::parse_fixed(&mut rec) {
+        Some((_, r)) => Some(r.names),
+        None => Some(Vec::new()),
     }
 }
 
@@ -161,7 +224,7 @@ pub(crate) fn maintain(drive: char, sh: Arc<Mutex<Shared>>) {
         loop {
             match open_volume(drive).and_then(|h| {
                 // cursor first, then scan: nothing is missed
-                let r = journal(h).and_then(|j| scan(h).map(|idx| (idx, j)));
+                let r = journal(h).and_then(|j| scan(drive, h).map(|idx| (idx, j)));
                 unsafe { CloseHandle(h) };
                 r
             }) {
@@ -202,7 +265,7 @@ pub(crate) fn save_with(sh: &Mutex<Shared>, persist: impl FnOnce(&[u8]) -> io::R
             return Ok(());
         }
         // Reserve exactly one snapshot, transiently. A failed allocation leaves the index dirty.
-        bytes.try_reserve_exact(48 + 12 * g.idx.ents.len() + g.idx.arena.len()).map_err(io::Error::other)?;
+        bytes.try_reserve_exact(56 + 12 * g.idx.ents.len() + 16 * g.idx.links.len() + g.idx.arena.len()).map_err(io::Error::other)?;
         g.idx.write_to(&mut bytes, g.jid, g.usn)?;
         g.dirty = false;
     }

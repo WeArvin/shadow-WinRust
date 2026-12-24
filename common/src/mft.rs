@@ -6,7 +6,7 @@ use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*, System::{IO::Dev
 pub const MASK: u64 = 0xFFFF_FFFF_FFFF;
 pub const ROOT: u32 = 5;
 
-pub struct Rec { pub parent: u32, pub name: String, pub dir: bool, pub alloc: u64, pub logical: u64 }
+pub struct Rec { pub parent: u32, pub name: String, pub names: Vec<(u32, String)>, pub dir: bool, pub alloc: u64, pub logical: u64 }
 
 pub fn rd(b: &[u8], o: usize, n: usize) -> Option<u64> {
     let s = b.get(o..o.checked_add(n)?)?;
@@ -49,14 +49,19 @@ pub fn data_runs(b: &[u8]) -> Option<Vec<(u64, u64)>> {
 
 /// Parses one raw MFT record into (base record ref, what it holds). Extension records (base != 0) carry attributes
 /// that did not fit in their base record (often $FILE_NAME or more $DATA); `merge` joins them. None for unused/garbage.
-pub fn parse(b: &mut [u8]) -> Option<(u64, Rec)> {
-    fixup(b)?;
+pub fn parse(b: &mut [u8]) -> Option<(u64, Rec)> { parse_inner(b, true) }
+
+/// Like `parse`, for a record FSCTL_GET_NTFS_FILE_RECORD already handed back with fixups undone.
+pub fn parse_fixed(b: &mut [u8]) -> Option<(u64, Rec)> { parse_inner(b, false) }
+
+fn parse_inner(b: &mut [u8], raw: bool) -> Option<(u64, Rec)> {
+    if raw { fixup(b)?; } else if b.get(..4)? != b"FILE" { return None; }
     let flags = rd(b, 0x16, 2)?;
     let base = rd(b, 0x20, 8)? & MASK;
     if flags & 1 == 0 { return None; }
     let used = (rd(b, 0x18, 4)? as usize).min(b.len());
     let mut o = rd(b, 0x14, 2)? as usize;
-    let (mut name, mut parent, mut ns) = (None::<String>, 0u32, 2u64);
+    let mut found: Vec<(u32, String, u64)> = Vec::new(); // every $FILE_NAME: a hard-linked file has one per link (A3-12)
     let (mut alloc, mut logical) = (0u64, 0u64);
     while o + 8 <= used {
         let ty = rd(b, o, 4)?;
@@ -71,11 +76,10 @@ pub fn parse(b: &mut [u8]) -> Option<(u64, Rec)> {
                     if c.checked_add(0x42).is_some_and(|hdr_end| hdr_end <= bound) {
                         let n = rd(b, c + 0x41, 1)?;
                         let nl = rd(b, c + 0x40, 1)? as usize;
-                        if (name.is_none() || (ns == 2 && n != 2)) && c.checked_add(0x42 + 2 * nl).is_some_and(|end| end <= bound) { // prefer a non-DOS name
+                        if c.checked_add(0x42 + 2 * nl).is_some_and(|end| end <= bound) {
                             let u16s: Vec<u16> = (0..nl).map(|i| rd(b, c + 0x42 + 2 * i, 2).unwrap_or(0) as u16).collect();
-                            name = Some(String::from_utf16_lossy(&u16s));
-                            parent = (rd(b, c, 8)? & MASK) as u32;
-                            ns = n;
+                            let item = ((rd(b, c, 8)? & MASK) as u32, String::from_utf16_lossy(&u16s), n);
+                            if !found.contains(&item) { found.push(item); }
                         }
                     }
                 }
@@ -93,7 +97,12 @@ pub fn parse(b: &mut [u8]) -> Option<(u64, Rec)> {
         }
         o += len;
     }
-    Some((base, Rec { parent, name: name.unwrap_or_default(), dir: flags & 2 != 0, alloc, logical }))
+    // A DOS 8.3 alias is not another link: drop it when the same parent also has a real name for this record.
+    let names: Vec<(u32, String)> = found.iter()
+        .filter(|(p, _, ns)| *ns != 2 || !found.iter().any(|(q, _, m)| q == p && *m != 2))
+        .map(|(p, n, _)| (*p, n.clone())).collect();
+    let (parent, name) = names.first().map(|(p, n)| (*p, n.clone())).unwrap_or_default();
+    Some((base, Rec { parent, name, names, dir: flags & 2 != 0, alloc, logical }))
 }
 
 pub fn merge(recs: &mut HashMap<u32, Rec>, id: u32, r: Rec) {
@@ -102,6 +111,7 @@ pub fn merge(recs: &mut HashMap<u32, Rec>, id: u32, r: Rec) {
         std::collections::hash_map::Entry::Occupied(o) => {
             let e = o.into_mut();
             if e.name.is_empty() { e.name = r.name; e.parent = r.parent; }
+            for item in r.names { if !e.names.contains(&item) { e.names.push(item); } }
             e.dir |= r.dir;
             e.alloc = e.alloc.saturating_add(r.alloc);
             e.logical = e.logical.saturating_add(r.logical);
@@ -270,6 +280,32 @@ mod tests {
         let mut bad = make_record_with_filename(10, "test", valid_value_len, b"ABCD1234EFGH");
         let (_, r) = parse(&mut bad).expect("record with truncated filename should still parse without garbage");
         assert_eq!(r.name, "");
+    }
+
+    #[test]
+    fn parse_keeps_every_hardlink_name_and_drops_the_dos_alias() {
+        let attr = |parent: u64, name: &str, ns: u8| {
+            let mut payload = vec![0u8; 0x42];
+            payload[..8].copy_from_slice(&parent.to_le_bytes());
+            payload[0x40] = name.encode_utf16().count() as u8;
+            payload[0x41] = ns;
+            for u in name.encode_utf16() { payload.extend_from_slice(&u.to_le_bytes()); }
+            let len = (24 + payload.len() + 7) & !7;
+            let mut a = vec![0u8; len];
+            a[..4].copy_from_slice(&0x30u32.to_le_bytes());
+            a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+            a[0x10..0x14].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            a[0x14..0x16].copy_from_slice(&24u16.to_le_bytes());
+            a[24..24 + payload.len()].copy_from_slice(&payload);
+            a
+        };
+        // one record, two links in different folders, plus the DOS alias of the first
+        let mut extra = attr(9, "alias.txt", 1);
+        extra.extend(attr(5, "ORIGIN~1.TXT", 2));
+        let mut rec = make_record_with_filename(12, "original.txt", 0x42 + 24, &extra);
+        let (_, r) = parse(&mut rec).unwrap();
+        assert_eq!(r.names, vec![(5, "original.txt".to_string()), (9, "alias.txt".to_string())]);
+        assert_eq!((r.parent, r.name.as_str()), (5, "original.txt"));
     }
 
     #[test]

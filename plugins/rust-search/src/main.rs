@@ -58,7 +58,7 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
     // A saved snapshot is only a head start: the journal replays everything that changed since it was written.
     let (idx, usn, how) = match load_saved(drive, &j) {
         Some((idx, usn)) => (idx, usn, "loaded"),
-        None => (scan(h)?, j.NextUsn, "scanned"),
+        None => (scan(drive, h)?, j.NextUsn, "scanned"),
     };
     unsafe { CloseHandle(h) };
     eprintln!("{how} {} entries in {:?}, serving {}", idx.len(), t.elapsed(), pipe_name(drive));
@@ -171,7 +171,7 @@ fn bench(drive: char, args: &[String]) -> Result<(), String> {
         return Err(winrust_common::t!("usage: rs --bench <term>", "usage: rs --bench <term>", tw: "用法：rs --bench <關鍵字>", uk: "використання: rs --bench <term>").into());
     }
     let h = open_volume(drive)?;
-    let idx = scan(h);
+    let idx = scan(drive, h);
     unsafe { CloseHandle(h) };
     let idx = idx?;
     for _ in 0..5 {
@@ -275,7 +275,7 @@ fn main() {
         let t = Instant::now();
         let idx = open_volume(d)
             .and_then(|h| {
-                let r = scan(h);
+                let r = scan(d, h);
                 unsafe { CloseHandle(h) };
                 r
             })
@@ -310,11 +310,44 @@ mod tests {
         let mut idx = sample();
         idx.insert((3 << 48) | 13, (9 << 48) | 6, "new.txt"); // real FRNs carry a sequence number up top
         assert_eq!(full_path(&idx, 'C', 13), "C:\\Users\\Docs\\new.txt");
+        idx.remove_name(13, 6, "new.txt"); // a rename is old-name removal plus new-name insert
         idx.insert(13, 6, "renamed.txt");
         idx.remove((3 << 48) | 7);
         assert_eq!(full_path(&idx, 'C', 13), "C:\\Users\\Docs\\renamed.txt");
         assert_eq!(query(&idx, 'C', &["report".into()], &[]).1, 1); // "Report Final.TXT" is gone
         assert_eq!(idx.len(), 7);
+    }
+
+
+    #[test]
+    fn hardlink_names_are_all_searchable_and_independent() {
+        let mut idx = sample();
+        idx.insert(20, 6, "original.txt");
+        idx.insert(20, 5, "alias.txt"); // second link, another folder: not a rename
+        idx.insert(20, 5, "alias.txt"); // duplicate event: still one entry
+        assert_eq!(idx.len(), 9);
+        let (p, total) = query(&idx, 'C', &["alias".into()], &[]);
+        assert_eq!((total, p[0].as_str()), (1, "C:\\Users\\alias.txt"));
+        let (p, total) = query(&idx, 'C', &["original".into()], &[]);
+        assert_eq!((total, p[0].as_str()), (1, "C:\\Users\\Docs\\original.txt"));
+        // renaming one link keeps the other
+        idx.remove_name(20, 6, "original.txt");
+        idx.insert(20, 6, "renamed.txt");
+        assert_eq!(query(&idx, 'C', &["alias".into()], &[]).1, 1);
+        assert_eq!(query(&idx, 'C', &["renamed".into()], &[]).1, 1);
+        // deleting the primary name promotes a surviving link; snapshot keeps both names
+        idx.remove_name(20, 6, "renamed.txt");
+        assert_eq!(full_path(&idx, 'C', 20), "C:\\Users\\alias.txt");
+        idx.insert(20, 6, "second.txt");
+        let (back, _, _) = Index::read_from(&snapshot(&idx)).unwrap();
+        assert_eq!(back.len(), idx.len());
+        assert_eq!(query(&back, 'C', &["second".into()], &[]).0[0], "C:\\Users\\Docs\\second.txt");
+        // reconcile to an exact name set, then to nothing
+        idx.set_names(20, &[(5, "only.txt".into())]);
+        assert_eq!(query(&idx, 'C', &["alias".into()], &[]).1, 0);
+        assert_eq!(query(&idx, 'C', &["only".into()], &[]).1, 1);
+        idx.set_names(20, &[]);
+        assert_eq!(query(&idx, 'C', &["only".into()], &[]).1, 0);
     }
 
     #[test]
@@ -357,6 +390,7 @@ mod tests {
     fn snapshot_roundtrips_including_garbage_and_deletes() {
         let mut idx = sample();
         idx.insert(13, 6, "old name");
+        idx.remove_name(13, 6, "old name");
         idx.insert(13, 6, "new name"); // leaves garbage in the arena
         idx.remove(7);
         let (back, jid, usn) = Index::read_from(&snapshot(&idx)).unwrap();

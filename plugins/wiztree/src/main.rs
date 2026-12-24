@@ -146,7 +146,7 @@ mod tests {
     fn overflow_preserves_bytes_and_reaches_each_child_once() {
         for count in [0, 1, 299, 300, 301, 599, 600, 3939] {
             let t = build((0..count).map(|i| (100 + i, Rec {
-                parent: ROOT, name: i.to_string(), dir: false, alloc: u64::from(i + 1), logical: 0,
+                parent: ROOT, name: i.to_string(), names: Vec::new(), dir: false, alloc: u64::from(i + 1), logical: 0,
             })).collect());
             let mut seen = std::collections::HashSet::new();
             let mut bytes = t.tot.get(&ROOT).copied().unwrap_or_default();

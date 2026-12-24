@@ -130,3 +130,9 @@ opt-level = 3 # the macOS style writes its glass and its fills into pixels itsel
 
 [profile.release.package.rust-glass]
 opt-level = 3 # Liquid Glass: per-frame work for the macOS style
+
+[profile.release.package.rust-settings]
+opt-level = 3 # software GDI/GDI+ redraws the whole window per animation frame: speed over size
+
+[profile.release.package.winrust-common]
+opt-level = 3 # shared style/glass rendering on the bar and settings hot paths: speed over size

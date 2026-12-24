@@ -2,12 +2,21 @@ use crate::*;
 
 pub(crate) const SHOW: usize = 100;
 
-pub(crate) fn full_path(idx: &Index, drive: char, mut rec: u32) -> String {
-    let mut parts = Vec::new();
+#[cfg(test)]
+pub(crate) fn full_path(idx: &Index, drive: char, rec: u32) -> String {
+    match idx.get(rec) {
+        Some((parent, name)) => full_path_from(idx, drive, parent, name),
+        None => format!("{drive}:\\"),
+    }
+}
+
+/// Path of one specific name of a record: a hard link lives in its own folder (A3-12).
+pub(crate) fn full_path_from(idx: &Index, drive: char, mut parent: u32, name: &str) -> String {
+    let mut parts = vec![name];
     // depth cap guards against cycles in a corrupt index
-    while let Some((parent, name)) = idx.get(rec) {
-        parts.push(name);
-        rec = parent;
+    while let Some((up, up_name)) = idx.get(parent) {
+        parts.push(up_name);
+        parent = up;
         if parts.len() > 256 {
             break;
         }
@@ -48,11 +57,21 @@ pub(crate) fn contains_ci(name: &str, t: &str) -> bool {
 }
 
 /// A record the user's exclusions hide: its path's names are compared on the way up to the root, no String is built.
-pub(crate) fn excluded(idx: &Index, drive: char, mut rec: u32, rules: &[Exclude]) -> bool {
+#[cfg(test)]
+pub(crate) fn excluded(idx: &Index, drive: char, rec: u32, rules: &[Exclude]) -> bool {
+    match idx.get(rec) {
+        Some((parent, name)) => excluded_from(idx, drive, parent, name, rules),
+        None => false,
+    }
+}
+
+/// Exclusion check for one specific name of a record, under its own folder (A3-12).
+pub(crate) fn excluded_from(idx: &Index, drive: char, mut parent: u32, name: &str, rules: &[Exclude]) -> bool {
     let mut names = Vec::with_capacity(16);
-    while let Some((parent, name)) = idx.get(rec) {
-        names.push(name);
-        rec = parent;
+    names.push(name);
+    while let Some((up, up_name)) = idx.get(parent) {
+        names.push(up_name);
+        parent = up;
         if names.len() > 256 {
             break;
         }
@@ -80,14 +99,15 @@ pub(crate) fn query(idx: &Index, drive: char, terms: &[String], rules: &[Exclude
 /// gives disjoint pages even when the parallel scan returns the same candidates in a different order.
 pub(crate) fn query_page(idx: &Index, drive: char, terms: &[String], rules: &[Exclude], offset: usize) -> (Vec<String>, usize) {
     // Launchable entries are candidates first so a name-length cut cannot drop them behind data files or folders.
-    let mut hits: Vec<(u8, u8, usize, u32)> = idx.par_filter_map(|rec, n| {
-        if !terms.iter().all(|t| term_matches(n, t)) || (!rules.is_empty() && excluded(idx, drive, rec, rules)) {
+    // a hit carries its own parent and name: hard links of one record are separate paths (A3-12)
+    let mut hits: Vec<(u8, u8, usize, u32, u32, String)> = idx.par_filter_map(|rec, parent, n| {
+        if !terms.iter().all(|t| term_matches(n, t)) || (!rules.is_empty() && excluded_from(idx, drive, parent, n, rules)) {
             return None;
         }
-        let n = n.to_lowercase(); // only for the few hits
-        let stem = strip_app_ext(&n);
-        let rank = if stem == terms[0] || n == terms[0] { 0 } else if n.starts_with(&terms[0]) { 1 } else { 2 };
-        Some((!is_launchable_ext(&n) as u8, rank, stem.len(), rec))
+        let lower = n.to_lowercase(); // only for the few hits
+        let stem = strip_app_ext(&lower);
+        let rank = if stem == terms[0] || lower == terms[0] { 0 } else if lower.starts_with(&terms[0]) { 1 } else { 2 };
+        Some((!is_launchable_ext(&lower) as u8, rank, stem.len(), rec, parent, n.to_string()))
     });
     let total = hits.len();
     if offset >= total { return (Vec::new(), total); }
@@ -99,9 +119,10 @@ pub(crate) fn query_page(idx: &Index, drive: char, terms: &[String], rules: &[Ex
     let block = &mut hits[start..];
     if block.len() > CAND { block.select_nth_unstable(CAND - 1); }
     // Ties: OS component stores (WinSxS, WindowsApps) last, then shorter paths first.
-    let mut paths: Vec<(u8, u8, u8, usize, String)> = block.iter().take(CAND).copied()
-        .map(|(_, rank, _, f)| {
-            let p = full_path(idx, drive, f);
+    let mut paths: Vec<(u8, u8, u8, usize, String)> = block.iter().take(CAND)
+        .map(|(_, rank, _, _, parent, name)| {
+            let rank = *rank;
+            let p = full_path_from(idx, drive, *parent, name);
             let l = p.to_lowercase();
             let tier = path_tier(&l);
             let junk = JUNK.iter().any(|j| l.contains(j)) as u8;
@@ -143,12 +164,12 @@ pub(crate) fn list_files(idx: &Index, drive: char, request: &str, rules: &[Exclu
     let (folder, exts) = request.split_once(LIST).unwrap_or((request, ""));
     let folder = format!("{}\\", folder.trim_end_matches('\\').to_lowercase());
     let exts: Vec<&str> = exts.split(',').collect();
-    let paths = idx.par_filter_map(|rec, n| {
+    let paths = idx.par_filter_map(|_rec, parent, n| {
         let (_, ext) = n.rsplit_once('.')?;
-        if !exts.iter().any(|e| ext.eq_ignore_ascii_case(e)) || excluded(idx, drive, rec, rules) {
+        if !exts.iter().any(|e| ext.eq_ignore_ascii_case(e)) || excluded_from(idx, drive, parent, n, rules) {
             return None;
         }
-        let p = full_path(idx, drive, rec);
+        let p = full_path_from(idx, drive, parent, n);
         p.to_lowercase().starts_with(&folder).then_some(p)
     });
     format!("{LIST}ok\n{}", paths.join("\n"))
