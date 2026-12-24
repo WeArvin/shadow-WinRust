@@ -63,7 +63,8 @@ enum Item {
 }
 
 fn run(prog: &str, args: &[&str]) -> (bool, String) {
-    match Command::new(prog).args(args).output() {
+    // A1-08: this runs elevated; a bare name would search this exe's folder first, so tools come from System32
+    match Command::new(winrust_common::launch::system_program(prog)).args(args).output() {
         Ok(o) => (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned()),
         Err(e) => (false, e.to_string()),
     }

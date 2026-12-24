@@ -1,7 +1,7 @@
 // name: Pomodoro timer
 // author: Resolutefemi
 // description: Focus and break timer widget on the top bar with start/pause/reset commands
-// permissions:
+// permissions: widget
 
 let focus_mins = setting("focus_minutes", 25);
 

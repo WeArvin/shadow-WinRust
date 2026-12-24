@@ -7,9 +7,9 @@ mod index;
 mod install;
 
 pub use index::{
-    Blocked, IndexEntry, advisory_url, compare_url, discussion_url, fetch_deny_list, is_blocked,
-    issue_tool_body, issue_url, open_in_browser, parse_deny_list, parse_index, pin_matches,
-    submission_body, url_encode, write_index,
+    Blocked, IndexEntry, advisory_url, compare_url, confirm_text, discussion_url, download_host,
+    fetch_deny_list, is_blocked, issue_tool_body, issue_url, open_in_browser, parse_deny_list,
+    parse_index, pin_matches, submission_body, url_encode, write_index,
 };
 pub use install::{
     author_url, download, download_file_name, extract_zip, fetch_manifest, fetch_manifest_text,
@@ -103,11 +103,11 @@ impl Manifest {
         if !CATEGORIES.iter().any(|c| c.eq_ignore_ascii_case(&self.category)) {
             return Err(format!("unknown category: {}", self.category));
         }
-        if self.version.trim().is_empty() {
-            return Err("version is required".into());
+        if self.version.trim().is_empty() || self.version.chars().count() > 32 {
+            return Err("version is required and at most 32 characters".into());
         }
-        if !self.download.starts_with("https://") {
-            return Err("download must be an https URL".into());
+        if !self.download.starts_with("https://") || self.download.chars().count() > 512 {
+            return Err("download must be an https URL of at most 512 characters".into());
         }
         if self.sha256.len() != 64 || !self.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err("sha256 must be 64 hex characters".into());
@@ -125,9 +125,12 @@ impl Manifest {
                 return Err("video must be an https URL".into());
             }
         }
+        if self.permissions.len() > 16 || self.screenshots.len() > 16 {
+            return Err("too many permissions or screenshots".into());
+        }
         for p in &self.permissions {
-            if p.trim().is_empty() {
-                return Err("empty permission".into());
+            if p.trim().is_empty() || p.chars().count() > 64 {
+                return Err("empty or over-long permission".into());
             }
         }
         Ok(())
@@ -476,5 +479,32 @@ permissions = ["network"]
         };
         assert!(pin_matches(&m, &e, "c1"));
         assert!(!pin_matches(&m, &e, "c2"));
+        // the card's name, category and author are pinned too: a manifest that renames itself or
+        // comes from another owner than the card showed is refused (A4-17)
+        let mut renamed = m.clone();
+        renamed.name = "Totally Safe".into();
+        assert!(!pin_matches(&renamed, &e, "c1"), "manifest name differs from the card");
+        let mut other = e.clone();
+        other.author = "someone-else".into();
+        assert!(!pin_matches(&m, &other, "c1"), "author differs from the repository owner");
+        let mut recat = m.clone();
+        recat.category = "Tools".into();
+        assert!(!pin_matches(&recat, &e, "c1"), "manifest category differs from the card");
+    }
+
+    #[test]
+    fn confirm_text_shows_manifest_facts_cleaned() {
+        let mut m = Manifest::parse(SAMPLE).unwrap();
+        m.description = format!("cat\u{202E} {}", "x".repeat(300));
+        let e = IndexEntry { file: "deskpet.zip".into(), commit: "c1".into(), sha256: m.sha256.clone(), name: m.name.clone(), category: m.category.clone(), author: "user".into(), repo: "user/deskpet".into() };
+        let text = confirm_text(&e, &m);
+        assert!(text.contains("Deskpet") && text.contains("1.2.0") && text.contains("user/deskpet"), "{text}");
+        assert!(text.contains("network"), "declared permissions shown: {text}");
+        assert!(text.contains("github.com"), "download host shown: {text}");
+        assert!(!text.contains('\u{202E}'), "no bidi marks: {text:?}");
+        assert!(text.contains('…'), "the long description is cut with a marker: {text}");
+        assert_eq!(download_host("https://user@GitHub.com:8443/x.zip"), Some("github.com".into()));
+        assert_eq!(download_host("http://github.com/x.zip"), None);
+        assert_eq!(download_host("https://exa mple.com/x"), None);
     }
 }

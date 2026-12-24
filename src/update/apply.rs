@@ -1,16 +1,14 @@
 use super::*;
 
-/// Leftovers of earlier swaps whose program has exited since.
+/// Leftovers of earlier swaps whose program has exited since. A `.old` with no target beside it is restored, not
+/// deleted: a crash between the swap's two renames left it as the only working copy (A1-14, `swap::sweep_leftovers`).
 pub(super) fn sweep() {
     let names = PAYLOAD.iter().map(|(n, _)| *n).chain(["WinRust.exe"]);
-    let dirs: Vec<PathBuf> = names.flat_map(targets).filter_map(|t| t.parent().map(Path::to_path_buf)).collect();
-    for d in dirs {
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-            let n = e.file_name().to_string_lossy().to_lowercase();
-            if n.contains(".exe.old") || n.ends_with(".exe.new") {
-                let _ = fs::remove_file(e.path());
-            }
-        }
+    let mut dirs: Vec<PathBuf> = names.flat_map(targets).filter_map(|t| t.parent().map(Path::to_path_buf)).collect();
+    dirs.sort();
+    dirs.dedup();
+    for d in &dirs {
+        swap::sweep_leftovers(d);
     }
     let _ = fs::remove_dir_all(home().join("update")); // legacy fixed staging dir
 }
@@ -169,7 +167,9 @@ pub(super) fn from_self(work: &Path) -> Result<String, String> {
     }
     let msg = if done.is_empty() { String::new() } else { tf!("{own}: обновлено {}", "{own}: updated {}", ja: "{own}: {} を更新しました", pt: "{own}: atualizado {}", zh: "{own}：已更新 {}", es: "{own}: actualizado {}", de: "{own}: {} aktualisiert", fr: "{own} : {} mis à jour", tr: "{own}: {} güncellendi", tw: "{own}：已更新 {}", uk: "{own}: оновлено {}", done.join(", ")) };
     if errs.is_empty() {
-        let _ = fs::write(home().join("plugins.txt"), &own); // failed files are retried on the next run
+        // failed files are retried on the next run; a marker that could not be recorded is an error too, so the
+        // retry (plugins.txt still behind version.txt) is visible instead of silently looping
+        swap::write_marker(&home().join("plugins.txt"), &own).map_err(|e| format!("{msg}; {e}"))?;
         sync_arp_version(&own);
         Ok(msg)
     } else { Err(format!("{msg}; {}", errs.join("; "))) }

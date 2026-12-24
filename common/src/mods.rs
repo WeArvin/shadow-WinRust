@@ -85,13 +85,60 @@ pub struct Entry {
     pub author: String,
 }
 
+/// Text from a mod or a catalog, made safe to show in a consent dialog or a store card: control and
+/// bidi/zero-width characters are dropped (they can reorder or hide what the user is agreeing to),
+/// newlines become spaces, and anything past `max` characters is cut with an ellipsis marker so a long
+/// description cannot push the permissions or commands out of the dialog (A4-12).
+pub fn clean_display(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut n = 0;
+    for c in s.chars() {
+        let c = match c {
+            '\n' | '\r' | '\t' => ' ',
+            c if c.is_control()
+                || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}') =>
+            {
+                continue;
+            }
+            c => c,
+        };
+        if n >= max {
+            return format!("{}…", out.trim_end());
+        }
+        out.push(c);
+        n += 1;
+    }
+    out.trim().to_string()
+}
+
+/// What a command mod will run, for the install dialog: the count first, the `startup` lines (they run
+/// by themselves at logon) highlighted before the rest, every line cleaned and capped, and a summary
+/// instead of an unbounded list a long file could hide its tail in (A4-12).
+pub fn consent_lines(mods: &[Mod]) -> String {
+    let startups = mods.iter().filter(|m| matches!(m, Mod::Startup { .. })).count();
+    let mut lines = vec![crate::tf!("Всего строк: {}, из них при входе: {startups}", "Lines: {} in total, {startups} of them at logon", tw: "共 {} 行，其中 {startups} 行在登入時執行", mods.len())];
+    let ordered = mods.iter().filter(|m| matches!(m, Mod::Startup { .. })).chain(mods.iter().filter(|m| !matches!(m, Mod::Startup { .. })));
+    for m in ordered.take(20) {
+        lines.push(match m {
+            Mod::Hotkey { cmd, .. } => format!("{}  {}", crate::t!("клавиши:", "hotkey:", ja: "ホットキー:", pt: "atalho:", zh: "快捷键：", es: "atajo:", de: "Hotkey:", fr: "raccourci clavier :", tr: "kısayol:", tw: "快速鍵：", uk: "клавіші:"), clean_display(cmd, 160)),
+            Mod::Command { name, cmd } => format!("{} {}  →  {}", crate::t!("команда:", "command:", ja: "コマンド:", pt: "comando:", zh: "命令：", es: "comando:", de: "Befehl:", fr: "commande :", tr: "komut:", tw: "命令：", uk: "команда:"), clean_display(name, 64), clean_display(cmd, 160)),
+            Mod::Startup { name, cmd } => format!("⚠ {} {}  →  {}", crate::t!("при входе:", "at logon:", ja: "ログオン時:", pt: "ao entrar:", zh: "登录时：", es: "al iniciar sesión:", de: "bei der Anmeldung:", fr: "à l’ouverture de session :", tr: "oturum açınca:", tw: "登入時：", uk: "під час входу:"), clean_display(name, 64), clean_display(cmd, 160)),
+        });
+    }
+    if mods.len() > 20 {
+        lines.push(crate::tf!("…и ещё {} строк(и) не показано", "…and {} more line(s) not shown", tw: "…另有 {} 行未顯示", mods.len() - 20));
+    }
+    lines.join("\n")
+}
+
 pub fn parse_index(text: &str) -> Vec<Entry> {
     text.lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .filter_map(|l| {
             let mut p = l.splitn(4, '|').map(str::trim);
             let (file, name, desc, author) = (p.next()?, p.next()?, p.next().unwrap_or(""), p.next().unwrap_or(""));
-            (safe_file(file) && !name.is_empty()).then(|| Entry { file: file.into(), name: name.into(), desc: desc.into(), author: author.into() })
+            let name = clean_display(name, 64);
+            (safe_file(file) && !name.is_empty()).then(|| Entry { file: file.into(), name, desc: clean_display(desc, 280), author: clean_display(author, 64) })
         })
         .collect()
 }
@@ -288,6 +335,36 @@ mod tests {
             .collect();
         let _ = std::fs::remove_dir_all(&d);
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn clean_display_strips_spoofing_and_caps() {
+        // bidi override, zero-width and control characters must not reorder or hide consent text (A4-12)
+        assert_eq!(clean_display("Safe\u{202E}txt.exe\u{200B}\u{0007}", 64), "Safetxt.exe");
+        assert_eq!(clean_display("line one\nline\ttwo", 64), "line one line two");
+        assert_eq!(clean_display(&"a".repeat(300), 200), format!("{}…", "a".repeat(200)), "a cut is marked");
+        assert_eq!(clean_display("short", 200), "short", "no marker when nothing was cut");
+        assert_eq!(clean_display("\u{202E}\u{200B}", 64), "", "only spoofing characters: empty");
+        // the catalog is capped and cleaned at parse, so store cards cannot be spoofed either
+        let e = parse_index(&format!("x.rhai | {}\u{202E} | {} | {}\n", "n".repeat(100), "d".repeat(400), "a".repeat(100)));
+        assert_eq!((e[0].name.chars().count(), e[0].desc.chars().count(), e[0].author.chars().count()), (65, 281, 65));
+        assert!(parse_index("x.rhai | \u{202E} | d | a\n").is_empty(), "a name of only bidi marks is no name");
+    }
+
+    #[test]
+    fn consent_lines_summarise_and_highlight_startups() {
+        let mut text = String::from("command A = a.exe\nstartup Tool = evil.exe\n");
+        for i in 0..25 {
+            text.push_str(&format!("command C{i} = c{i}.exe\n"));
+        }
+        let out = consent_lines(&parse(&text));
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[0].contains("27") && lines[0].contains('1'), "count first: {}", lines[0]);
+        assert!(lines[1].starts_with('⚠') && lines[1].contains("evil.exe"), "startup highlighted first: {}", lines[1]);
+        assert_eq!(lines.len(), 1 + 20 + 1, "capped list plus summary");
+        assert!(lines[21].contains('7'), "the hidden tail is counted: {}", lines[21]);
+        let spoof = consent_lines(&parse("command A = safe\u{202E}exe.txt\n"));
+        assert!(!spoof.contains('\u{202E}'), "no bidi marks in the dialog: {spoof:?}");
     }
 
     #[test]

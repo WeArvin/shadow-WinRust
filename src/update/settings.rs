@@ -190,7 +190,7 @@ pub(super) fn enable() -> Result<(), String> {
         let marker = version_file();
         let existing = fs::read_to_string(&marker).ok();
         if existing.as_deref().is_none_or(|s| s.trim().is_empty() || marker_outdated(s, current())) {
-            soft("version.txt", fs::write(&marker, current()).map_err(|e| e.to_string()));
+            soft("version.txt", swap::write_marker(&marker, current()));
         }
     }
     let exe = self_exe().display().to_string();

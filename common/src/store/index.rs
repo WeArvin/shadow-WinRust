@@ -31,10 +31,11 @@ pub fn parse_index(text: &str) -> Vec<IndexEntry> {
             file: parts[0].to_string(),
             commit: parts[1].to_string(),
             sha256: parts[2].to_string(),
-            name: parts[3].to_string(),
-            category: parts[4].to_string(),
-            author: parts[5].to_string(),
-            repo: parts.get(6).copied().unwrap_or("").to_string(),
+            // card text is cleaned and capped at parse, like mod catalog text (A4-12)
+            name: crate::mods::clean_display(parts[3], 64),
+            category: crate::mods::clean_display(parts[4], 32),
+            author: crate::mods::clean_display(parts[5], 64),
+            repo: crate::mods::clean_display(parts.get(6).copied().unwrap_or(""), 80),
         });
     }
     out
@@ -53,11 +54,53 @@ pub fn write_index(entries: &[IndexEntry]) -> String {
     s
 }
 
-/// True when a manifest's download hash matches the pinned index entry and commit.
+/// True when a manifest matches the pinned index entry and commit: download hash and file, and also
+/// the name and category the store card showed and the author (the repository owner), so what the user
+/// clicked is what gets installed (A4-17).
 pub fn pin_matches(manifest: &Manifest, entry: &IndexEntry, commit: &str) -> bool {
+    let owner = entry.repo.split('/').next().unwrap_or("");
     entry.commit == commit
         && entry.sha256.eq_ignore_ascii_case(&manifest.sha256)
         && entry.file == manifest.download.rsplit('/').next().unwrap_or(&manifest.download)
+        && entry.name.eq_ignore_ascii_case(&manifest.name)
+        && entry.category.eq_ignore_ascii_case(&manifest.category)
+        && (entry.repo.is_empty() || owner.eq_ignore_ascii_case(&entry.author))
+}
+
+/// The host an https download URL comes from, for the install confirmation; `None` for anything else.
+pub fn download_host(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    (!host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))).then(|| host.to_ascii_lowercase())
+}
+
+/// What the app-store install confirmation shows, from the pinned manifest (not the card): name,
+/// author, version, description, declared permissions and the download host, all cleaned and capped
+/// so none of it can spoof or push the rest out of the dialog (A4-17, A4-12).
+pub fn confirm_text(entry: &IndexEntry, manifest: &Manifest) -> String {
+    use crate::mods::clean_display;
+    let perms = if manifest.permissions.is_empty() {
+        crate::t!("не заявлены", "none declared", tw: "未宣告").to_string()
+    } else {
+        let mut shown: Vec<String> = manifest.permissions.iter().take(8).map(|p| clean_display(p, 64)).collect();
+        if manifest.permissions.len() > 8 {
+            shown.push(crate::tf!("и ещё {}", "and {} more", tw: "另有 {}", manifest.permissions.len() - 8));
+        }
+        shown.join(", ")
+    };
+    let host = download_host(&manifest.download).unwrap_or_else(|| clean_display(&manifest.download, 80));
+    crate::tf!(
+        "Установить {} {}?\n\nАвтор: {} ({})\n{}\n\nЗаявленные разрешения: {perms}\nЗагрузка с: {host}\n\nЭто обычная программа: она будет работать с вашими правами, разрешения выше — только заявление автора, а не песочница.",
+        "Install {} {}?\n\nAuthor: {} ({})\n{}\n\nDeclared permissions: {perms}\nDownloads from: {host}\n\nThis is a normal program: it will run with your rights, and the permissions above are the author's declaration, not a sandbox.",
+        tw: "安裝 {} {}？\n\n作者：{} ({})\n{}\n\n宣告的權限：{perms}\n下載來源：{host}\n\n這是一般程式：它將以您的權限執行，上述權限只是作者的宣告，並非沙箱。",
+        clean_display(&manifest.name, 64),
+        clean_display(&manifest.version, 32),
+        clean_display(&entry.author, 64),
+        clean_display(&entry.repo, 80),
+        clean_display(&manifest.description, 200)
+    )
 }
 
 /// A blocked entry: a (commit, sha256) pair that must never be installed.

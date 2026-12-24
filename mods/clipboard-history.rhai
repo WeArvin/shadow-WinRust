@@ -1,7 +1,7 @@
 // name: Clipboard history
 // author: Resolutefemi
 // description: Keeps recent clipboard items searchable from Alt+Space
-// permissions: clipboard
+// permissions: clipboard, search
 
 on clipboard(text) {
     if text == "" { return }

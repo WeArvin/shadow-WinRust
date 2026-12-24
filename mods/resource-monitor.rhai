@@ -1,7 +1,7 @@
 // name: Resource monitor
 // author: YoungerHy
 // description: Shows CPU and memory usage on the taskbar and flags heavy load
-// permissions: system
+// permissions: system, widget
 
 // Heavy-load threshold in percent. Users can change it from the mod's settings
 // without touching the code.

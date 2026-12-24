@@ -220,18 +220,22 @@ pub(super) fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Ar
         need(match *perm { "windows" => pp.windows, "system" => pp.system, _ => pp.clipboard }, perm)?;
         a(&|r| Reg::capped(&mut r.on, (ev.to_string(), f.clone()), 64, "on"))
     });
-    let a = add.clone();
+    let (a, pp) = (add.clone(), p2.clone());
     e.register_fn("widget", move |name: &str, s: Dynamic, f: FnPtr| -> Res<()> {
+        need(pp.widget, "widget")?; // bar text is a permission, not a free registration (A4-02)
         let s = secs(&s).filter(|s| *s >= 1.0).unwrap_or(5.0);
         a(&|r| Reg::capped(&mut r.widgets, (name.to_string(), s, f.clone()), 32, "widget"))
     });
-    let a = add.clone();
-    e.register_fn("search", move |f: FnPtr| a(&|r| Reg::capped(&mut r.search, f.clone(), 8, "search")));
+    let (a, pp) = (add.clone(), p2.clone());
+    e.register_fn("search", move |f: FnPtr| -> Res<()> {
+        need(pp.search, "search")?; // a search block reads every query the user types (A4-02)
+        a(&|r| Reg::capped(&mut r.search, f.clone(), 8, "search"))
+    });
     let (a, pp) = (add.clone(), p2.clone());
     e.register_fn("expand", move |trigger: &str, f: FnPtr| -> Res<()> {
         need(pp.keyboard, "keyboard")?;
-        if trigger.chars().count() < 2 {
-            return Err(t!("expand: сокращение не короче 2 символов", "expand: the trigger is at least 2 characters", ja: "expand: 短縮形は 2 文字以上です", pt: "expand: o gatilho tem pelo menos 2 caracteres", zh: "expand：触发词至少 2 个字符", es: "expand: el disparador tiene al menos 2 caracteres", de: "expand: Das Kürzel hat mindestens 2 Zeichen", fr: "expand : le déclencheur doit comporter au moins 2 caractères", tr: "expand: tetikleyici en az 2 karakter olmalı", tw: "expand：觸發詞至少需 2 個字元", uk: "expand: скорочення має містити щонайменше 2 символи").into());
+        if !(2..=32).contains(&trigger.chars().count()) {
+            return Err(t!("expand: сокращение от 2 до 32 символов", "expand: the trigger is 2 to 32 characters", tw: "expand：觸發詞需為 2 到 32 個字元").into());
         }
         a(&|r| Reg::capped(&mut r.expand, (trigger.to_string(), f.clone()), 256, "expand"))
     });

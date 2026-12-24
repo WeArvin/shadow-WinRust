@@ -132,3 +132,53 @@ workflow on the pull request into this fork's `main` (the separate
 shadow-build workflow file could not be pushed by the GitHub App, which
 lacks workflows permission). Merging that PR produces the installer artifact
 from the `main` push.
+
+## Phase 2 hardening (2026-12-24)
+Research and audit first (RustSec/OSV dependency check, unsafe/unwrap counts,
+clippy/CI practice), then fixes, all with regression tests:
+- **A1-07** preset `WINRUST_SID` can no longer aim per-user changes at another
+  account: the installer settles or removes it from the detected session, and
+  task/profile paths read the detected session, not the environment.
+- **A1-14** update swap crash window: sweep restores a stranded `.old` when the
+  target is missing instead of deleting the only copy; staged copies and
+  version/plugins markers are synced (temp + rename) before they count.
+- **A1-08** debloat/purge spawn system tools by absolute System32 path.
+- **A3-05/A3-06** cleaner: other users' profiles are out of scope for project
+  and big-old items; `target` folders are Ask-only like `node_modules`, never
+  default-deleted; unreadable folders count as busy, not idle; ProgramData,
+  Recovery, System Volume Information and $Recycle.Bin are excluded.
+- **A3-11** MFT parser rejects implausible record/cluster geometry, uses
+  checked/saturating arithmetic and caps its capacity hint, so a crafted NTFS
+  volume cannot panic it or force a giant allocation.
+- **A3-16** search pipe: silent clients time out instead of holding all 8
+  instances, fragmented requests are read whole, replies are capped at 8 MiB
+  on both sides, and a non-reading client has its write cancelled after 10 s.
+- **A4-13** an elevated launcher refuses mod/app install, removal and startup
+  commands; mods never run as admin.
+- **A4-12** consent text is sanitised and capped (bidi/control stripped,
+  startup lines highlighted first), so a mod cannot push its permissions
+  off-screen or spoof a checked badge.
+- **A4-08** expand keystroke buffer clears on foreground change, after 5 s
+  idle and on reload; classic Win32 password fields are never recorded
+  (browser/UIA password fields remain a known gap); triggers are capped and
+  listed in consent.
+- **A4-02 remainder** `search` (query access) and `widget` are now real
+  declared permissions; shipped mods declare them. Note: two shipped mods are
+  in `mods/verified.txt`; their header edits change their hashes, so checked
+  installs refuse them until the owner re-signs (fail-closed, by design).
+- **A4-17** app-store install shows a confirmation with manifest
+  name/version/author/repo/description/permissions/download host and warns the
+  app runs with user rights; the unconditional "Reviewed" badge is gone;
+  removal confirms and surfaces errors; name/category/author are pinned.
+- Dependency check: one RustSec advisory touches the tree
+  (curve25519-dalek 4.1.3 AVX-512 backend). Verified not exposed here: no
+  AVX-512 feature is enabled and CI builds for generic x86-64; production use
+  is signature verification only. Re-check if target flags ever change.
+
+Still deferred, avoided by the safe profile: A1-10 multi-user installer
+blindness, A2-08 shell overlay supervision, A3-12 hardlink indexing, the
+medium/low tail, blanket pedantic/unwrap lints (328 unwraps, 1,775 unsafe
+blocks with 4 SAFETY comments — ratchet per touched crate, not big-bang), and
+`overflow-checks` in release (panic=abort makes it a crash-risk tradeoff to
+measure first). Do not install mods from untrusted sources and keep the
+shell/search replacements off this PC until those land.

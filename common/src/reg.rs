@@ -188,7 +188,19 @@ pub fn dword(out: &str) -> Option<u32> {
 
 /// Set by the installer for its children when the signed-in user is not the elevated account (UAC was answered with another
 /// administrator): the SID of the signed-in user. Per-user keys then go to `HKU\<sid>`, not to the elevated account's HKCU.
+/// Trust boundary: a value inherited from whoever started the installer is not evidence of anything (A1-07), so the
+/// installer's session init always overwrites or removes it from the detected session before any consumer reads it;
+/// children only ever see the value the installer itself settled.
 pub const SID_ENV: &str = "WINRUST_SID";
+
+/// What `SID_ENV` must hold after the installer detects the session: the signed-in user's SID only when that user is
+/// not the elevated account, and nothing otherwise (same user, or detection failed) — never an inherited preset.
+pub fn settled_sid_env(detected: Option<(&str, bool)>) -> Option<&str> {
+    match detected {
+        Some((sid, true)) => Some(sid),
+        _ => None,
+    }
+}
 
 pub fn valid_sid(s: &str) -> bool {
     s.starts_with("S-1-") && s.len() > 4 && s.chars().all(|c| c.is_ascii_digit() || c == '-' || c == 'S')
@@ -222,6 +234,14 @@ mod tests {
         assert_eq!(for_user(r"HKCUX\a", "S-1-5-21-9"), r"HKCUX\a");
         assert_eq!(for_user("/v", "S-1-5-21-9"), "/v");
         assert!(valid_sid("S-1-5-21-1-2-3-1001") && !valid_sid("S-1-5-x; calc") && !valid_sid(""));
+    }
+
+    #[test]
+    fn a_preset_sid_env_is_never_kept() {
+        // A1-07: only a detected other user sets WINRUST_SID; same user or unknown removes any inherited preset
+        assert_eq!(settled_sid_env(Some(("S-1-5-21-1-2-3-1001", true))), Some("S-1-5-21-1-2-3-1001"));
+        assert_eq!(settled_sid_env(Some(("S-1-5-21-1-2-3-1001", false))), None);
+        assert_eq!(settled_sid_env(None), None);
     }
 
     #[test]

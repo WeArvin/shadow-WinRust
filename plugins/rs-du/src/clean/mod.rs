@@ -38,7 +38,24 @@ fn quiet_for(m: &fs::Metadata, days: u64) -> bool {
 
 /// A dir is idle when it and its direct children (release/, debug/, .package-lock.json...) are quiet for `days`.
 fn idle(p: &Path, days: u64) -> bool {
-    p.metadata().is_ok_and(|m| quiet_for(&m, days)) && fs::read_dir(p).into_iter().flatten().flatten().all(|e| e.metadata().is_ok_and(|m| quiet_for(&m, days)))
+    // unreadable counts as busy, never idle: an error must not make a folder deletable (A3-06)
+    if !p.metadata().is_ok_and(|m| quiet_for(&m, days)) { return false; }
+    match fs::read_dir(p) {
+        Ok(mut rd) => rd.all(|e| e.is_ok_and(|e| e.metadata().is_ok_and(|m| quiet_for(&m, days)))),
+        Err(_) => false,
+    }
+}
+
+/// True for paths inside another user's profile (`<drive>:\Users\<someone else>\...`): the cleaner
+/// runs elevated, so other people's files are never its business (A3-05). Pure, for tests.
+fn other_user(low: &str, own: &str) -> bool {
+    let Some(rest) = low.get(3..).and_then(|s| s.strip_prefix("users\\")) else { return false };
+    let who = rest.split('\\').next().unwrap_or_default();
+    !who.is_empty() && who != own
+}
+
+fn own_profile() -> String {
+    guard::known(guard::Known::Profile).and_then(|h| h.file_name().map(|n| n.to_string_lossy().to_lowercase())).unwrap_or_default()
 }
 
 pub(super) fn subdirs(base: &Path, pred: impl Fn(&str) -> bool) -> Vec<PathBuf> {
@@ -108,7 +125,8 @@ fn projects(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char) -> V
         let path = path_of(recs, id, drive).0;
         // installed apps ship their own node_modules (VS Code, Discord, Node, Unity...): deleting those breaks them
         let low = path.to_lowercase();
-        if low.contains("\\appdata\\") || low[3..].starts_with("program files") || low[3..].starts_with("windows") { continue; }
+        if low.contains("\\appdata\\") || ["program files", "windows", "programdata", "system volume information", "recovery", "$recycle.bin"].iter().any(|d| low[3..].starts_with(d)) { continue; }
+        if other_user(&low, &own_profile()) { continue; } // another user's projects are not ours to delete (A3-05)
         let p = PathBuf::from(path);
         if !idle(&p, 30) { continue; } // still being built or installed into: somebody is working here
         out.push((p, tot.get(&id).copied().unwrap_or(0)));
@@ -140,7 +158,7 @@ fn big_old(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, skip:
     for (s, id) in c {
         let p = PathBuf::from(path_of(recs, id, drive).0);
         let low = p.to_string_lossy().to_lowercase();
-        if !low[3..].starts_with("users\\") || NO.iter().any(|k| low.contains(k)) || skip.contains(&p) || !p.metadata().is_ok_and(|m| quiet_for(&m, 180)) { continue; }
+        if !low[3..].starts_with("users\\") || other_user(&low, &own_profile()) || NO.iter().any(|k| low.contains(k)) || skip.contains(&p) || !p.metadata().is_ok_and(|m| quiet_for(&m, 180)) { continue; }
         out.push(Item { risk: Risk::Ask, how: How::Quarantine, label: p.to_string_lossy().into(), min_age: 180, idle: 0, note: t!("Большой файл, который давно не открывали.", "A large file that has not been opened for a long time.", ja: "長期間開かれていない大きなファイルです。", pt: "Um arquivo grande que não é aberto há muito tempo.", zh: "很久没有打开过的大文件。", es: "Un archivo grande que no se abre desde hace mucho.", de: "Eine große Datei, die lange nicht geöffnet wurde.", fr: "Fichier volumineux qui n’a pas été ouvert depuis longtemps.", tr: "Uzun süredir açılmamış büyük bir dosya.", tw: "很久沒有開啟過的大型檔案。", uk: "Великий файл, який давно не відкривали."), paths: vec![p], bytes: s });
         if out.len() == 15 { break; }
     }
@@ -181,10 +199,10 @@ use quarantine::{parse, save};
 pub fn clean(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, apply: bool, ask: bool, all: bool, safe_only: bool) {
     let cutoff = SystemTime::now(); // nothing created or touched after this is deleted, however long the prompt sits (A3-03)
     let mut items = rules();
-    // Portable programs ship node_modules next to package.json too and cannot be told from a project: never picked by default.
+    // Portable programs ship node_modules/target next to package.json/Cargo.toml too and cannot be told from a project: never picked by default (A3-06).
     let (node, target): (Vec<_>, Vec<_>) = projects(recs, tot, drive).into_iter().partition(|(p, _)| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("node_modules")));
     for (risk, list, label, note) in [
-        (Risk::Rebuild, target, t!("Папки сборки Rust (target)", "Rust build folders (target)", tw: "Rust 建置資料夾 (target)", uk: "Теки збірки Rust (target)"), t!("Пересоберутся при следующей сборке.", "They are rebuilt on the next build.", tw: "下次建置時會自動重新產生。", uk: "Перезберуться під час наступної збірки.")),
+        (Risk::Ask, target, t!("Папки сборки Rust (target)", "Rust build folders (target)", tw: "Rust 建置資料夾 (target)", uk: "Теки збірки Rust (target)"), t!("Проекты пересоберут их при следующей сборке, а переносные программы с такой папкой перестанут работать.", "Projects rebuild them on the next build, portable programs that carry such a folder stop working.", tw: "專案下次建置時會重新產生，但內含此資料夾的可攜式程式將會無法運作。", uk: "Проєкти перезберуть їх під час наступної збірки, а портативні програми з такою текою перестануть працювати.")),
         (Risk::Ask, node, t!("Папки node_modules", "node_modules folders", tw: "node_modules 資料夾", uk: "Теки node_modules"), t!("Проекты восстановят их через npm install, а переносные программы с такими папками перестанут работать.", "Projects get them back with npm install, portable programs that carry such folders stop working.", tw: "專案可透過 npm install 還原，但內含此資料夾的可攜式程式將會無法運作。", uk: "Проєкти відновлять їх через npm install, а портативні програми з такими теками перестануть працювати.")),
     ] {
         items.push(Item { risk, how: How::Remove, label: label.into(), note, min_age: 0, idle: 30, bytes: list.iter().map(|x| x.1).sum(), paths: list.into_iter().map(|x| x.0).collect() });
@@ -272,6 +290,14 @@ mod tests {
         select("n", &mut s); assert_eq!(s, [false; 4]);
         for no in ["no", "q", "нет", "exit", "1 no"] { let mut s = [true; 4]; select(no, &mut s); assert_eq!(s, [false; 4], "{no}"); }
         select("a", &mut s); assert_eq!(s, [true; 4]);
+    }
+
+    #[test]
+    fn other_users_profiles_are_out_of_scope() {
+        assert!(other_user(r"c:\users\alice\proj\target", "bob"));
+        assert!(!other_user(r"c:\users\bob\proj\target", "bob"));
+        assert!(!other_user(r"d:\work\target", "bob"));
+        assert!(!other_user(r"c:\users\", "bob"));
     }
 
     #[test]

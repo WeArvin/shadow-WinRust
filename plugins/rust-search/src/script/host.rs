@@ -122,6 +122,8 @@ pub struct Perms {
     pub windows: bool,
     pub system: bool,
     pub keyboard: bool,
+    pub search: bool,            // read every search-card query (A4-02)
+    pub widget: bool,            // show text on the bar (A4-02)
     pub open: bool,              // folders, documents, Settings and shell pages
     pub open_hosts: Vec<String>, // hosts whose pages `open` may show
     pub net: Vec<String>,        // hosts `fetch` may reach
@@ -151,6 +153,8 @@ pub fn perms_of(src: &str) -> Perms {
             _ if w == "windows" => (p.windows, hosts) = (true, 0),
             _ if w == "system" => (p.system, hosts) = (true, 0),
             _ if w == "keyboard" => (p.keyboard, hosts) = (true, 0),
+            _ if w == "search" => (p.search, hosts) = (true, 0),
+            _ if w == "widget" => (p.widget, hosts) = (true, 0),
             _ if w == "open" => (p.open, hosts) = (true, 0),
             _ if hosts == 1 && w.contains('.') => p.net.push(w),
             _ if hosts == 2 && w.contains('.') => p.open_hosts.push(w),
@@ -190,7 +194,13 @@ impl Perms {
             v.push(t!("система: процессор, память, батарея, громкость и музыка", "system: CPU, memory, battery, volume and media", ja: "システム: CPU、メモリ、バッテリー、音量、メディア", pt: "sistema: CPU, memória, bateria, volume e mídia", zh: "系统：CPU、内存、电池、音量和媒体", es: "sistema: CPU, memoria, batería, volumen y multimedia", de: "System: CPU, Arbeitsspeicher, Akku, Lautstärke und Medien", fr: "système : processeur, mémoire, batterie, volume et médias", tr: "sistem: CPU, bellek, pil, ses ve medya", tw: "系統：CPU、記憶體、電池、音量與媒體", uk: "система: процесор, пам'ять, батарея, гучність і медіа").to_string());
         }
         if self.keyboard {
-            v.push(t!("клавиатура: нажимать клавиши и печатать текст, сокращения", "keyboard: press keys and type text, text expansions", ja: "キーボード: キー入力と文字入力、テキスト展開", pt: "teclado: pressionar teclas e digitar texto, expansões", zh: "键盘：按键和输入文字、文本扩展", es: "teclado: pulsar teclas, escribir texto y expansiones de texto", de: "Tastatur: Tasten drücken und Text eingeben, Textkürzel", fr: "clavier : appuyer sur des touches, saisir du texte et développer du texte", tr: "klavye: tuşlara bas, yazı yaz, metin genişlet", tw: "鍵盤：按鍵與輸入文字、文字擴展", uk: "клавіатура: натискати клавіші та вводити текст, скорочення").to_string());
+            v.push(t!("клавиатура: нажимать клавиши и печатать текст; сокращения следят за набираемым текстом", "keyboard: press keys and type text; text expansions watch what you type", ja: "キーボード: キー入力と文字入力、テキスト展開", pt: "teclado: pressionar teclas e digitar texto, expansões", zh: "键盘：按键和输入文字、文本扩展", es: "teclado: pulsar teclas, escribir texto y expansiones de texto", de: "Tastatur: Tasten drücken und Text eingeben, Textkürzel", fr: "clavier : appuyer sur des touches, saisir du texte et développer du texte", tr: "klavye: tuşlara bas, yazı yaz, metin genişlet", tw: "鍵盤：按鍵與輸入文字；文字擴展會監看您輸入的文字", uk: "клавіатура: натискати клавіші та вводити текст, скорочення").to_string());
+        }
+        if self.search {
+            v.push(t!("поиск: читать текст, который вы вводите в поиске", "search: read the text you type in the search card", tw: "搜尋：讀取您在搜尋卡中輸入的文字").to_string());
+        }
+        if self.widget {
+            v.push(t!("панель: показывать свой текст на панели задач", "bar: show its own text on the taskbar", tw: "工作列：在工作列上顯示自身文字").to_string());
         }
         if self.open {
             v.push(t!("открывать: папки, документы и страницы настроек", "open: folders, documents and Settings pages", tw: "開啟：資料夾、文件與設定頁面").to_string());

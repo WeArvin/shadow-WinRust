@@ -1,6 +1,7 @@
 // name: Agent status
 // author: Tejas-MD
 // description: shows what Claude Code is doing (thinking, a tool, idle) as a pill on the bar; needs the topbar-agent-status Claude mod
+// permissions: widget
 
 // The Claude half (install it in Claude Code): https://github.com/Tejas-MD/topbar-agent-status
 // It writes `status = ...` into this mod's settings file
