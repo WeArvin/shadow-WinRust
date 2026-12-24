@@ -413,6 +413,9 @@ permissions = ["network"]
         let cases: Vec<Vec<(&str, &[u8])>> = vec![
             vec![("../evil.txt", b"x")],
             vec![("/abs.txt", b"x")],
+            vec![("C:\\abs.txt", b"x")],
+            vec![("C:abs.txt", b"x")],
+            vec![("\\\\server\\share\\evil.txt", b"x")],
             vec![("a.txt:evil", b"x")],
             vec![("CON", b"x")],
             vec![("dir/aux.txt", b"x")],

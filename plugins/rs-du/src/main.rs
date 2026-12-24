@@ -158,18 +158,22 @@ mod tests {
 
     #[test]
     fn wipe_empties_dir_but_keeps_it() {
-        let d = env::temp_dir().join("rs-du-test-wipe");
+        // under the checkout, not %TEMP%: a junction anywhere above the temp folder makes the
+        // wipe guard refuse the whole tree, which is the guard working, not a test failure
+        let d = env::current_dir().unwrap().join(format!("rs-du-test-wipe-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(d.join("a/b")).unwrap();
         fs::write(d.join("a/b/f"), [0u8; 100]).unwrap();
         fs::write(d.join("g"), [0u8; 50]).unwrap();
         assert_eq!(dir_size(&d), 150);
         let cutoff = std::time::SystemTime::now();
+        // NTFS stamps from the clock tick, which can lag now(): wait past one tick so the
+        // fresh file's timestamp is really after the cutoff
+        std::thread::sleep(std::time::Duration::from_millis(100));
         fs::write(d.join("fresh"), [0u8; 5]).unwrap(); // written after the scan: must survive (A3-03)
         clean::wipe(&d, cutoff, 0);
-        assert!(d.is_dir() && dir_size(&d) == 5 && d.join("fresh").exists());
-        fs::remove_file(d.join("fresh")).unwrap();
-        fs::remove_dir(&d).unwrap();
+        assert!(d.is_dir() && dir_size(&d) == 5 && d.join("fresh").exists(), "{}", d.display());
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

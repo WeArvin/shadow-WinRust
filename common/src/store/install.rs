@@ -142,11 +142,36 @@ pub fn download(url: &str) -> Option<Vec<u8>> {
 pub fn extract_zip(data: &[u8], dir: &std::path::Path) -> Result<(), String> {
     use std::io::Cursor;
     let mut archive = zip::ZipArchive::new(Cursor::new(data)).map_err(|e| e.to_string())?;
+    // the zip reader indexes entries by name, so exact duplicates collapse into one and the
+    // per-entry duplicate check below never sees them; read the central directory names directly
+    if let Some(eocd) = data.windows(4).rposition(|w| w == b"PK\x05\x06").filter(|&e| e + 22 <= data.len() && e + 22 + u16::from_le_bytes([data[e + 20], data[e + 21]]) as usize == data.len()) {
+        let mut at = u32::from_le_bytes([data[eocd + 16], data[eocd + 17], data[eocd + 18], data[eocd + 19]]) as usize;
+        let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        while at + 46 <= data.len() && &data[at..at + 4] == b"PK\x01\x02" {
+            let (n, x, c) = (u16::from_le_bytes([data[at + 28], data[at + 29]]) as usize,
+                u16::from_le_bytes([data[at + 30], data[at + 31]]) as usize,
+                u16::from_le_bytes([data[at + 32], data[at + 33]]) as usize);
+            if at + 46 + n > data.len() {
+                break;
+            }
+            let name = String::from_utf8_lossy(&data[at + 46..at + 46 + n]).replace('\\', "/").to_ascii_lowercase();
+            if !name.ends_with('/') && !names.insert(name.clone()) {
+                return Err(format!("duplicate zip entry {name:?}"));
+            }
+            at += 46 + n + x + c;
+        }
+    }
     let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new(); // lower-cased path -> is_dir
     let mut entries: Vec<(usize, std::path::PathBuf, bool)> = Vec::new();
     for i in 0..archive.len() {
         let file = archive.by_index(i).map_err(|e| e.to_string())?;
         let name = file.name().unwrap_or_default();
+        // enclosed_name strips a leading root/drive prefix instead of refusing it; an entry that
+        // claims an absolute path is hostile even if the stripped form would land inside dir.
+        let b = name.as_bytes();
+        if name.starts_with(['/', '\\']) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+            return Err(format!("zip entry {name:?} escapes the install folder"));
+        }
         let Some(rel) = file.enclosed_name() else {
             return Err(format!("zip entry {name:?} escapes the install folder"));
         };
@@ -194,6 +219,18 @@ pub fn extract_zip(data: &[u8], dir: &std::path::Path) -> Result<(), String> {
     for (i, rel, is_dir) in entries {
         let outpath = dir.join(&rel);
         let parent = outpath.parent().ok_or("zip entry has no parent folder")?;
+        // a junction/symlink already sitting in the target tree must not redirect the write,
+        // whether or not canonicalize resolves it on this Windows version
+        let mut probe = dir.to_path_buf();
+        for part in rel.parent().map(|p| p.components().collect::<Vec<_>>()).unwrap_or_default() {
+            probe.push(part);
+            if std::fs::symlink_metadata(&probe).is_ok_and(|m| {
+                use std::os::windows::fs::MetadataExt;
+                m.file_type().is_symlink() || m.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+            }) {
+                return Err(format!("zip entry {:?} would be written through a link", rel.display()));
+            }
+        }
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let real_parent = parent.canonicalize().map_err(|e| e.to_string())?;
         if !real_parent.starts_with(&root) {
