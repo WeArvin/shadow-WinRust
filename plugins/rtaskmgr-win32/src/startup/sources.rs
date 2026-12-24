@@ -42,7 +42,9 @@ pub(super) fn decode_task_file(b: &[u8]) -> String {
 
 /// Файлы задач лежат в System32\Tasks (читает только администратор); папка \Microsoft — сама Windows, её не показываем.
 pub(super) fn tasks() -> Vec<Item> {
-    let Some(root) = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join(r"System32\Tasks")) else { return vec![] };
+    let root = PathBuf::from(winrust_common::launch::system_program("schtasks.exe"))
+        .parent().map(|d| d.join("Tasks"));
+    let Some(root) = root else { return vec![] };
     let mut out = vec![];
     let mut stack = vec![root.clone()];
     while let Some(dir) = stack.pop() {

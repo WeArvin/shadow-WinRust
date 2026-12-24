@@ -1,6 +1,6 @@
 use super::*;
 use std::{fs, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}};
-use winrust_common::{t};
+use winrust_common::{t, tf};
 use crate::undo::UndoAction;
 
 /// What a job posts back to the window as WM_JOB: the error (if any), an undo record for a finished file
@@ -8,7 +8,7 @@ use crate::undo::UndoAction;
 /// `cut`: a cut that fully arrived, with its clipboard sequence number (the clipboard may be emptied now).
 pub(crate) struct JobDone { pub err: Option<String>, pub undo: Option<UndoAction>, pub invalidate_undo: bool, pub cut: Option<u32> }
 
-pub(crate) enum JobProduct { Undo(UndoAction), Moved(UndoAction, u32), Partial(UndoAction, String), Invalidate, None }
+pub(crate) enum JobProduct { Undo(UndoAction), Moved(UndoAction, u32), Partial(UndoAction, String), Warning(String), Invalidate, None }
 
 pub(super) struct JobError { pub(super) message: String, pub(super) invalidate_undo: bool }
 
@@ -61,13 +61,16 @@ pub(super) fn spawn(h: isize, what: String, f: impl FnOnce(&Arc<Progress>) -> Re
     std::thread::spawn(move || {
         background_io(); // the whole job (walking, copying, deleting) stays friendly to the UI and other apps
         let r = f(&p);
-        complete(&p, matches!(r, Err(_) | Ok(JobProduct::Partial(..))));
+        complete(&p, matches!(r, Err(_) | Ok(JobProduct::Partial(..) | JobProduct::Warning(_))));
         let _ = ticker.join();
         let mut cut = None;
         let (err, undo, invalidate_undo) = match r {
             Ok(JobProduct::Undo(undo)) => (None, Some(undo), false),
             Ok(JobProduct::Moved(undo, seq)) => { cut = Some(seq); (None, Some(undo), false) }
             Ok(JobProduct::Partial(undo, err)) => (Some(err), Some(undo), false),
+            // Finished, but not completely (e.g. folder links left out of an archive): say so, and
+            // block older undo entries like Invalidate, since the disk did change.
+            Ok(JobProduct::Warning(err)) => (Some(err), None, true),
             Ok(JobProduct::Invalidate) => (None, None, true),
             Ok(JobProduct::None) => (None, None, false),
             Err(e) => (Some(e.message), None, e.invalidate_undo),
@@ -92,6 +95,7 @@ pub(super) fn folder_link_in(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Everything under `src`, folders before their contents. Links and junctions to folders are not followed (no loops).
+#[cfg(test)]
 pub(super) fn walk(src: &Path, rel: PathBuf, out: &mut Vec<Entry>) -> std::io::Result<()> {
     walk_in(src, rel, out, None, false)
 }
@@ -99,6 +103,17 @@ pub(super) fn walk(src: &Path, rel: PathBuf, out: &mut Vec<Entry>) -> std::io::R
 /// Like `walk`, but stops early (returning no error) as soon as `stop` is set, so cancelling a huge tree is quick.
 /// `links`: folder links are listed as folders (never entered), so a delete removes the link itself.
 pub(super) fn walk_in(src: &Path, rel: PathBuf, out: &mut Vec<Entry>, stop: Option<&AtomicBool>, links: bool) -> std::io::Result<()> {
+    walk_core(src, rel, out, stop, links, None)
+}
+
+/// Like `walk_in` for a copy or an archive, but every folder link/junction left out is collected in
+/// `skipped`: following one could loop or copy a whole drive, yet silently omitting it makes an
+/// incomplete copy or archive look complete (A2-04), so the caller must report them.
+pub(super) fn walk_reporting(src: &Path, rel: PathBuf, out: &mut Vec<Entry>, stop: Option<&AtomicBool>, skipped: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    walk_core(src, rel, out, stop, false, Some(skipped))
+}
+
+fn walk_core(src: &Path, rel: PathBuf, out: &mut Vec<Entry>, stop: Option<&AtomicBool>, links: bool, mut skipped: Option<&mut Vec<PathBuf>>) -> std::io::Result<()> {
     if stop.is_some_and(|s| s.load(Relaxed)) {
         return Ok(());
     }
@@ -112,14 +127,26 @@ pub(super) fn walk_in(src: &Path, rel: PathBuf, out: &mut Vec<Entry>, stop: Opti
             if stop.is_some_and(|s| s.load(Relaxed)) {
                 break;
             }
-            walk_in(&e.path(), rel.join(e.file_name()), out, stop, links)?;
+            walk_core(&e.path(), rel.join(e.file_name()), out, stop, links, skipped.as_deref_mut())?;
         }
     } else if md.file_type().is_symlink() && fs::metadata(src).is_ok_and(|m| m.is_dir()) {
-        // a directory link: skipped on purpose
+        // a directory link: never entered, and never silently dropped either
+        if let Some(skipped) = skipped {
+            skipped.push(src.to_path_buf());
+        }
     } else {
         out.push((src.to_path_buf(), rel, Some(fs::metadata(src).map_or(md.len(), |m| m.len()))));
     }
     Ok(())
+}
+
+/// The first few skipped folder links, one per line, for a warning that must name what was left out.
+pub(super) fn link_list(links: &[PathBuf]) -> String {
+    let mut lines: Vec<String> = links.iter().take(5).map(|p| p.display().to_string()).collect();
+    if links.len() > 5 {
+        lines.push(tf!("… и ещё {}", "… and {} more", ja: "… ほか {} 件", pt: "… e mais {}", zh: "… 还有 {} 个", es: "… y {} más", de: "… und {} weitere", fr: "… et {} de plus", tr: "… ve {} tane daha", tw: "… 還有 {} 個", uk: "… і ще {}", links.len() - 5));
+    }
+    lines.join("\n")
 }
 
 /// `name`, or "name (2).ext", "name (3).ext"... the first that does not exist in `dir`.

@@ -54,16 +54,16 @@ The head comment (`name`, `author`, `description`, `permissions`) is shown in th
 | `on window_focused(w) { ... }` | when another window comes to the front · needs `windows` |
 | `on battery(level) { ... }` | when the battery level changes · needs `system` |
 | `on clipboard(text) { ... }` | when the clipboard changes · needs `clipboard` |
-| `widget "Name" 30.sec { "text" }` | the block's text shows on the bar, refreshed at that interval (5 s if left out) |
-| `search q { [ ... ] }` | adds rows to the search card for the typed text `q`: return a string, an array of strings, or maps `#{title: "...", subtitle: "...", copy: "..."}` / `#{title: "...", open: "https://..."}` |
-| `expand ";mail" { "me@example.com" }` | typing the trigger replaces it with the block's text · needs `keyboard` |
+| `widget "Name" 30.sec { "text" }` | the block's text shows on the bar, refreshed at that interval (5 s if left out) · needs `widget` |
+| `search q { [ ... ] }` | adds rows to the search card for the typed text `q`: return a string, an array of strings, or maps `#{title: "...", subtitle: "...", copy: "..."}` / `#{title: "...", open: "https://..."}` (the row's `open:` needs the same `open` permission and host as `open()`) · needs `search` |
+| `expand ";mail" { "me@example.com" }` | typing the trigger replaces it with the block's text · needs `keyboard`; the trigger is 2–32 characters, at most 256 per mod |
 
 ### Functions
 
 | Function | | Permission |
 |---|---|---|
-| `say(text)`, `say(title, text)` | a message box | |
-| `open(target)` | a web page (`https://...`), a Settings page (`ms-settings:...`), a shell folder (`shell:Downloads`, a name only), a folder or a document. Never a program or a script: returns `false` | |
+| `say(text)`, `say(title, text)` | a message box (at most 10 a minute per mod; `open` is paced the same way) | |
+| `open(target)` | a web page (only on a host declared with `open:host`, or a `net:` host), a Settings page (`ms-settings:...`), a shell folder (`shell:Downloads`, a name only), a folder or a document (the last three need the bare `open`). Never a program or a script: returns `false` | `open`, `open:host` |
 | `now()`, `today()`, `time()` | `"2026-11-29 12:34:56"`, `"2026-11-29"`, `"12:34"` | |
 | `setting(key, default)` | a value the user can change: the store's settings button opens the mod's settings file | |
 | `save(key, value)`, `load(key, default)` | the mod's own memory, kept between restarts | |
@@ -84,10 +84,10 @@ Everything else is plain Rhai: `let`, `if`, `for`, `while`, functions (`fn name(
 ### Permissions
 
 ```rust
-// permissions: clipboard, windows, system, keyboard, net:api.open-meteo.com api.github.com
+// permissions: clipboard, windows, system, keyboard, search, widget, open, open:example.com other.org, net:api.open-meteo.com api.github.com
 ```
 
-Without a permission its functions stop the block with a clear error. The store shows the permissions before installing, and moderators check that a mod uses them for what it says.
+Without a permission its functions stop the block with a clear error. The store shows the permissions before installing, and moderators check that a mod uses them for what it says. `search` means the mod reads every query typed into the search card; `widget` means it shows its own text on the bar; `keyboard` with `expand` blocks means WinRust watches the text you type for the mod's triggers (the last few characters only, forgotten when you switch windows, after a few seconds, and never in a password field it can recognise).
 
 What a script mod can never do: start programs, read or write files (beyond its own settings, memory and log), load other code, reach hosts it did not declare, run as administrator. A runaway loop is stopped.
 

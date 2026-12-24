@@ -19,12 +19,12 @@ use std::{
 mod common;
 use common::*;
 use winrust_common::content::{self, LIST};
-use winrust_common::search::{Exclude, REQUEST_MAX, ask_excluding, excludes, is_launchable_ext, parse_excludes, path_tier, strip_app_ext};
+use winrust_common::search::{Exclude, REPLY_MAX, REQUEST_MAX, ask_excluding, excludes, is_launchable_ext, parse_excludes, path_tier, strip_app_ext};
 use windows_sys::Win32::{
     Foundation::*,
     Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES},
     Storage::FileSystem::*,
-    System::{IO::DeviceIoControl, Ioctl::*, Pipes::*},
+    System::{IO::{CancelIoEx, DeviceIoControl}, Ioctl::*, Pipes::*},
 };
 
 mod index;
@@ -103,8 +103,33 @@ fn answer(pipe: HANDLE, drive: char, idx: &Mutex<Shared>) -> ! {
         if ok != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
             // ManuallyDrop: the pipe handle is reused for the next client, so File must not close it
             let mut f = ManuallyDrop::new(unsafe { File::from_raw_handle(pipe as _) });
+            // A client that connects and says nothing must not hold this instance for ever, and a
+            // fragmented request must not be read as the whole query (A3-16): poll for the first
+            // bytes with a deadline, then keep reading until the pipe goes quiet or the cap hits.
             let mut buf = [0u8; REQUEST_MAX];
-            if let Ok(n) = f.read(&mut buf) {
+            let mut n = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut quiet_since: Option<Instant> = None;
+            loop {
+                let mut avail = 0u32;
+                let peeked = unsafe { PeekNamedPipe(pipe, ptr::null_mut(), 0, ptr::null_mut(), &mut avail, ptr::null_mut()) } != 0;
+                if peeked && avail > 0 {
+                    match f.read(&mut buf[n..]) {
+                        Ok(0) => break,
+                        Ok(m) => { n += m; quiet_since = None; if n == buf.len() { break; } }
+                        Err(_) => break,
+                    }
+                } else if n > 0 {
+                    let since = *quiet_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_millis(100) { break; }
+                    thread::sleep(Duration::from_millis(5));
+                } else if Instant::now() > deadline {
+                    break;
+                } else {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+            if n > 0 {
                 // the typed text, then the client's exclusions, one per line (common/src/search.rs, request)
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let (q, rest) = req.split_once('\n').unwrap_or((&req, ""));
@@ -115,9 +140,23 @@ fn answer(pipe: HANDLE, drive: char, idx: &Mutex<Shared>) -> ! {
                     Some(l) => Some(list_files(&idx.lock().unwrap().idx, drive, l, &rules)),
                     None => (!terms.is_empty()).then(|| render(&idx.lock().unwrap().idx, drive, &terms, &rules)),
                 };
-                if let Some(out) = out {
+                if let Some(mut out) = out {
+                    if out.len() > REPLY_MAX { // a whole-drive list must not be unbounded (A3-16)
+                        out.truncate(REPLY_MAX);
+                        if let Some(cut) = out.rfind('\n') { out.truncate(cut + 1); }
+                    }
+                    // a client that never reads must not park this instance: cancel the write after 10 s
+                    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let (flag, handle) = (done.clone(), pipe as usize);
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_secs(10));
+                        if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            unsafe { CancelIoEx(handle as HANDLE, ptr::null()) };
+                        }
+                    });
                     let _ = f.write_all(out.as_bytes());
                     let _ = f.sync_all(); // FlushFileBuffers: wait until the client has read the reply
+                    done.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }

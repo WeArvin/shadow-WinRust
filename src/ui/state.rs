@@ -133,7 +133,7 @@ pub(crate) unsafe fn finished(hwnd: HWND) {
 }
 
 /// The custom page's job: removes what was unticked, installs what was ticked, nothing else. A failed step does not
-/// stop the others; the failures are listed at the end. `h` = window to repaint between steps.
+/// stop independent others, but a dependent step is skipped (A1-01); the failures are listed at the end.
 pub(crate) fn apply(h: isize) -> Result<String, String> {
     let (rm, add) = diff();
     // diff() lists removals in reverse install order already: rust-explorer before topbar, else rs-shell restarts the bar or starts an Explorer that never becomes the shell (#324)
@@ -143,10 +143,15 @@ pub(crate) fn apply(h: isize) -> Result<String, String> {
 pub(super) fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<String, String> {
     *STEPS.lock().unwrap() = steps.clone();
     let (mut added, mut removed, mut failed, mut warned) = (Vec::new(), Vec::new(), Vec::new(), false);
+    let mut failed_steps: Vec<(&str, bool)> = Vec::new(); // A1-01: a dependent step does not run after its prerequisite failed
     for (i, install) in steps {
         JOB.store(i, Relaxed);
         unsafe { InvalidateRect(h as HWND, null(), 0) };
-        let r = if install { install_plugin(i) } else { uninstall_plugin(i) };
+        let r = match blocked_by(PLUGINS[i].name, install, &failed_steps) {
+            Some(dep) => Err(tf!("пропущено: шаг {dep} не удался", "skipped: the {dep} step failed", tw: "已略過：{dep} 步驟失敗")),
+            None if install => install_plugin(i),
+            None => uninstall_plugin(i),
+        };
         match r {
             Ok(_) => {
                 warned |= !WARN.lock().unwrap().is_empty(); // each step clears the list first
@@ -154,6 +159,7 @@ pub(super) fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> 
                 RESULTS.lock().unwrap().push((i, install, None));
             }
             Err(e) => {
+                failed_steps.push((PLUGINS[i].name, install));
                 failed.push(format!("{}: {e}", PLUGINS[i].title.get()));
                 RESULTS.lock().unwrap().push((i, install, Some(e)));
             }

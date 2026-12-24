@@ -166,7 +166,7 @@ pub(crate) fn check_release(
     }
     let msg = if done.is_empty() { tf!("{}: всё актуально", "{}: up to date", ja: "{}: 最新です", pt: "{}: atualizado", zh: "{}：已是最新", es: "{}: al día", de: "{}: auf dem neuesten Stand", fr: "{} : à jour", tr: "{}: güncel", tw: "{}：已是最新版本", uk: "{}: усе актуально", m.version) } else { tf!("{}: обновлено {}", "{}: updated {}", ja: "{}: {} を更新しました", pt: "{}: atualizado {}", zh: "{}：已更新 {}", es: "{}: actualizado {}", de: "{}: {} aktualisiert", fr: "{} : {} mis à jour", tr: "{}: {} güncellendi", tw: "{}：已更新 {}", uk: "{}: оновлено {}", m.version, done.join(", ")) };
     if errs.is_empty() {
-        fs::write(&vfile, &m.version).map_err(|e| format!("{msg}; version.txt: {e}"))?; // failed files are retried: the version is recorded only when all went through
+        swap::write_marker(&vfile, &m.version).map_err(|e| format!("{msg}; {e}"))?; // failed files are retried: the version is recorded only when all went through
         Ok(msg)
     } else {
         Err(format!("{msg}; {}", errs.join("; ")))

@@ -40,18 +40,6 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn wipe(p: &Path) {
-    if let Ok(rd) = fs::read_dir(p) {
-        for e in rd.flatten() {
-            let q = e.path();
-            let _ = match e.file_type() {
-                Ok(t) if t.is_dir() => fs::remove_dir_all(&q),
-                Ok(t) if std::os::windows::fs::FileTypeExt::is_symlink_dir(&t) => fs::remove_dir(&q), // the link, not its target
-                _ => fs::remove_file(&q),
-            }; // locked/in-use: skipped
-        }
-    }
-}
 
 fn scan_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<(char, usize, usize)> {
     let mut args = args.into_iter();
@@ -170,15 +158,22 @@ mod tests {
 
     #[test]
     fn wipe_empties_dir_but_keeps_it() {
-        let d = env::temp_dir().join("rs-du-test-wipe");
+        // under the checkout, not %TEMP%: a junction anywhere above the temp folder makes the
+        // wipe guard refuse the whole tree, which is the guard working, not a test failure
+        let d = env::current_dir().unwrap().join(format!("rs-du-test-wipe-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(d.join("a/b")).unwrap();
         fs::write(d.join("a/b/f"), [0u8; 100]).unwrap();
         fs::write(d.join("g"), [0u8; 50]).unwrap();
         assert_eq!(dir_size(&d), 150);
-        wipe(&d);
-        assert!(d.is_dir() && dir_size(&d) == 0 && fs::read_dir(&d).unwrap().count() == 0);
-        fs::remove_dir(&d).unwrap();
+        let cutoff = std::time::SystemTime::now();
+        // NTFS stamps from the clock tick, which can lag now(): wait past one tick so the
+        // fresh file's timestamp is really after the cutoff
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        fs::write(d.join("fresh"), [0u8; 5]).unwrap(); // written after the scan: must survive (A3-03)
+        clean::wipe(&d, cutoff, 0);
+        assert!(d.is_dir() && dir_size(&d) == 5 && d.join("fresh").exists(), "{}", d.display());
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

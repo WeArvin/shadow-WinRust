@@ -59,7 +59,7 @@ fn rt<R>(f: impl FnOnce(&mut Rt) -> R) -> R {
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 static WIDGETS: Mutex<Vec<(usize, usize, String)>> = Mutex::new(Vec::new());
 static EXPAND: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new()); // (trigger, script, block)
-static TYPED: Mutex<String> = Mutex::new(String::new());
+static TYPED: Mutex<dispatch::Typed> = Mutex::new(dispatch::Typed::new());
 
 fn scripts() -> Scripts {
     st(|s| s.scripts.iter().map(|x| x.2.clone()).collect())
@@ -121,6 +121,7 @@ pub unsafe fn reset(h: HWND) {
         }
         r.names = names;
     });
+    TYPED.lock().unwrap().clear(); // a reload must not keep half a trigger from before it
     WIDGETS.lock().unwrap().retain(|w| widgets.iter().any(|x| x.0 == w.0 && x.1 == w.1));
     write_widgets();
     let timers = !every.is_empty() || !at.is_empty() || !widgets.is_empty() || battery;

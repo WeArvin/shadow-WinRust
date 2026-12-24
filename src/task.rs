@@ -109,6 +109,22 @@ pub fn run_prefix(prefix: &str) -> usize {
     started
 }
 
+/// Whether a task of this name is registered at all.
+pub fn exists(name: &str) -> bool {
+    root().is_ok_and(|f| unsafe { f.GetTask(&BSTR::from(name)) }.is_ok())
+}
+
+/// Whether any root-folder task name starts with `prefix` (the rs-search-<drive> SYSTEM indexers).
+pub fn any_prefix(prefix: &str) -> bool {
+    let Ok(folder) = root() else { return false };
+    let Ok(tasks) = (unsafe { folder.GetTasks(0) }) else { return false };
+    (1..=unsafe { tasks.Count() }.unwrap_or(0)).any(|i| {
+        unsafe { tasks.get_Item(&VARIANT::from(i)) }.ok()
+            .and_then(|t| unsafe { t.Name() }.ok())
+            .is_some_and(|n| n.to_string().starts_with(prefix))
+    })
+}
+
 /// Ends the running copies of a task: `delete` leaves them running (#1569).
 pub fn stop(name: &str) -> Result<(), String> {
     unsafe { root()?.GetTask(&BSTR::from(name)).and_then(|t| t.Stop(0)) }.map_err(|e| format!("task {name}: {e}"))

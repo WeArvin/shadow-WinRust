@@ -414,10 +414,39 @@ mod tests {
         let (a, b) = (d.join("a"), d.join("b"));
         fs::write(&a, "old").unwrap();
         fs::copy(&a, &b).unwrap();
-        assert!(!changed_since_copy(&a, &b));
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
-        fs::File::options().write(true).open(&a).unwrap().set_modified(later).unwrap();
-        assert!(changed_since_copy(&a, &b));
+        // CopyFileExW carries the source time over; fs::copy does not, so set it by hand.
+        let t = fs::metadata(&a).unwrap().modified().unwrap();
+        fs::File::options().write(true).open(&b).unwrap().set_modified(t).unwrap();
+        assert!(!changed_since_copy(&a, &b), "an identical copy with the source time");
+        // A2-02: a same-size rewrite that even keeps the time is caught by the contents.
+        fs::write(&a, "new").unwrap();
+        fs::File::options().write(true).open(&a).unwrap().set_modified(t).unwrap();
+        assert!(changed_since_copy(&a, &b), "same size, same time, other contents");
+        // And a time only a second apart counts too: no blanket FAT tolerance on an NTFS temp folder.
+        fs::write(&a, "old").unwrap();
+        fs::File::options().write(true).open(&a).unwrap().set_modified(t + std::time::Duration::from_secs(1)).unwrap();
+        assert!(changed_since_copy(&a, &b), "written to a second after the copy");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_move_keeps_a_source_rewritten_at_the_same_size_during_the_copy() {
+        // A2-02 end to end: the copy is made, the source is then rewritten in place at the same
+        // size (its time put back, the hardest case), and the delete phase must keep it.
+        let d = tmp("moveedited");
+        tree(&d);
+        fs::create_dir_all(d.join("dst")).unwrap();
+        copy_now(&[d.join("src")], &d.join("dst"), false, &Progress::new(String::new())).unwrap();
+        let mut entries = vec![];
+        walk(&d.join("src"), "src".into(), &mut entries).unwrap();
+        let edited = d.join("src/one.txt");
+        let t = fs::metadata(d.join("dst/src/one.txt")).unwrap().modified().unwrap();
+        fs::write(&edited, "HELLO").unwrap(); // "hello" was copied; same size, other contents
+        fs::File::options().write(true).open(&edited).unwrap().set_modified(t).unwrap();
+        let tops = [(d.join("src"), d.join("dst/src"))];
+        assert!(finish_move_with(&tops, &entries, &Progress::new(String::new()), || true).is_err());
+        assert_eq!(fs::read_to_string(&edited).unwrap(), "HELLO", "the edited source stays");
+        assert_eq!(fs::read_to_string(d.join("dst/src/one.txt")).unwrap(), "hello", "and so does the copy");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -539,6 +568,11 @@ mod tests {
         fs::create_dir_all(dst.join("src2")).unwrap();
         fs::write(dst.join("src1/a.txt"), "a").unwrap();
         fs::write(dst.join("src2/b.txt"), "b").unwrap();
+        // a real copy carries the source time over (CopyFileExW); the delete phase checks it exactly
+        for (src, copy) in [(src1.join("a.txt"), dst.join("src1/a.txt")), (src2.join("b.txt"), dst.join("src2/b.txt"))] {
+            let t = fs::metadata(&src).unwrap().modified().unwrap();
+            fs::File::options().write(true).open(&copy).unwrap().set_modified(t).unwrap();
+        }
         let tops = vec![(src1.clone(), dst.join("src1")), (src2.clone(), dst.join("src2"))];
         let p = Progress::new(String::new());
         // let the first item finish, then cancel before the second
@@ -608,7 +642,33 @@ mod tests {
         assert!(ok, "mklink /J");
         let failed = copy_now(&[d.join("src")], &d.join("dst"), true, &Progress::new(String::new())).unwrap_err();
         assert!(failed.1, "a partial copy must invalidate older undo entries");
+        assert!(failed.0.contains("link"), "the refusal names the skipped link: {}", failed.0);
         assert!(d.join("src/one.txt").is_file() && d.join("dst/src/one.txt").is_file());
+        let _ = fs::remove_dir(d.join("src/a/link"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_copy_and_a_zip_report_the_folder_link_they_left_out() {
+        // A2-04: neither may claim plain success for a tree whose junction was omitted.
+        let d = tmp("copylink");
+        tree(&d);
+        fs::create_dir_all(d.join("dst")).unwrap();
+        fs::create_dir_all(d.join("elsewhere")).unwrap();
+        fs::write(d.join("elsewhere/secret.txt"), "not copied").unwrap();
+        let ok = std::process::Command::new("cmd").creation_flags(0x0800_0000).args(["/c", "mklink", "/J"]).arg(d.join("src").join("a").join("link")).arg(d.join("elsewhere")).output().unwrap().status.success();
+        assert!(ok, "mklink /J");
+        match copy_now(&[d.join("src")], &d.join("dst"), false, &Progress::new(String::new())).unwrap() {
+            Copied::DoneSkipping(_, warning) => assert!(warning.contains("link"), "{warning}"),
+            other => panic!("expected a copy that reports the skipped link, got {other:?}"),
+        }
+        assert!(d.join("dst/src/one.txt").is_file() && !d.join("dst/src/a/link").exists(), "the rest copied, the link did not");
+        assert!(d.join("src/a/link").exists(), "a copy never touches the source");
+        let z = d.join("out.zip");
+        let warning = zip_now(&[d.join("src")], &z, &Progress::new(String::new())).unwrap();
+        assert!(warning.is_some_and(|w| w.contains("link")), "the archive is kept but reported incomplete");
+        extract_one(&z, &d.join("back")).unwrap();
+        assert!(d.join("back/src/one.txt").is_file() && !d.join("back/src/a/link").exists());
         let _ = fs::remove_dir(d.join("src/a/link"));
         let _ = fs::remove_dir_all(&d);
     }

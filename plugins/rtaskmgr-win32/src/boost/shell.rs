@@ -11,7 +11,7 @@ const IFEO: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Exe
 
 /// Вместо процесса Windows запускает systray.exe: он ничего не показывает и сразу завершается.
 fn noop_debugger() -> String {
-    format!(r"{}\System32\systray.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
+    winrust_common::launch::system_program("systray.exe")
 }
 
 fn w(s: &str) -> Vec<u16> {
@@ -50,7 +50,14 @@ pub(super) fn shell_set(on: bool) -> Result<String, String> {
             }
             let v = w(&noop_debugger());
             let rc = unsafe { RegSetKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), w("Debugger").as_ptr(), REG_SZ, v.as_ptr() as *const _, (v.len() * 2) as u32) };
-            processes().iter().filter(|p| p.1.eq_ignore_ascii_case(exe)).for_each(|p| { sys::kill(p.0); });
+            // only this session's/user's shell helpers, identity-checked, graceful first
+            let targets: Vec<sys::ProcId> = processes().into_iter()
+                .filter(|f| f.name.eq_ignore_ascii_case(exe) && !sys::is_protected(&f.name)
+                    && sys::session_of(f.id.pid).is_some_and(|s| Some(s) == sys::own_session())
+                    && sys::same_user(&f.id))
+                .map(|f| f.id).collect();
+            sys::close_gracefully(&targets, 1000);
+            targets.iter().for_each(|id| { sys::kill_id(id); });
             rc
         } else if cur.as_deref().is_some_and(ours) {
             unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), w("Debugger").as_ptr()) }

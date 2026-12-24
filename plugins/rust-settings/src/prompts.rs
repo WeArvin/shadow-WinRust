@@ -193,13 +193,14 @@ pub(super) unsafe fn submit_prompt(hwnd: HWND) {
             }
             Some(Prompt::EapUser(n)) if s.trim().is_empty() => APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::EapUser(n)), Some(t!("Введите имя пользователя", "Enter the user name", ja: "ユーザー名を入力してください", pt: "Digite o nome de usuário", zh: "输入用户名", es: "Escribe el nombre de usuario", de: "Benutzernamen eingeben", fr: "Saisissez le nom d’utilisateur", tr: "Kullanıcı adını gir", tw: "請輸入使用者名稱", uk: "Введіть ім'я користувача").into()))),
             Some(Prompt::EapUser(n)) => open_prompt(hwnd, Prompt::EapPass(n, s.trim().to_string())),
-            Some(Prompt::EapPass(n, user)) => match wifi::add_eap_and_connect(&n.ssid, &n.raw, n.eap.unwrap_or("WPA2"), &user, &s, false, Some(&n.iface)) {
+            Some(Prompt::EapPass(n, user)) => open_prompt(hwnd, Prompt::EapServer(n, user, s.clone())),
+            Some(Prompt::EapServer(n, user, pass)) => match wifi::add_eap_and_connect(&n.ssid, &n.raw, n.eap.unwrap_or("WPA2"), &user, &pass, s.trim(), false, Some(&n.iface)) {
                 Ok(profile) => {
                     close_prompt(hwnd);
                     start_wait(hwnd, n.ssid.clone(), profile, true);
                 }
                 Err(e) => {
-                    APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::EapPass(n, user)), Some(e)));
+                    APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::EapServer(n, user, pass)), Some(e)));
                     SendMessageW(ed as HWND, EM_SETSEL, 0, -1);
                 }
             },

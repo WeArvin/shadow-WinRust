@@ -15,8 +15,19 @@ if ($Package) { $runs = , @($root, @('-p', $Package)) } else {
 foreach ($r in $runs) {
     Push-Location $r[0]
     $sel = $r[1]
-    cargo clippy @sel --all-targets -- -D warnings; $c = $LASTEXITCODE
-    if (-not $c) { cargo test @sel; $c = $LASTEXITCODE }
+    $ErrorActionPreference = 'Continue' # native stderr must not become a terminating error
+    cargo clippy @sel --all-targets -- -D warnings 2>&1 | Tee-Object -Variable clippyOut; $c = $LASTEXITCODE
+    # surface the first errors as CI annotations: the log itself is not always reachable
+    if ($c) { $clippyOut | Select-String '^error' | Select-Object -First 10 | ForEach-Object { Write-Host "::error::clippy: $_" } }
+    if (-not $c) {
+        cargo test @sel 2>&1 | Tee-Object -Variable testOut; $c = $LASTEXITCODE
+        if ($c) {
+            $names = $testOut | Select-String '^    [a-zA-Z0-9_]+(::[a-zA-Z0-9_]+)+$' | ForEach-Object { $_.Line.Trim() } | Select-Object -Unique
+            if ($names) { $names | ForEach-Object { Write-Host "::error::test failed: $_" } }
+            else { $testOut | Select-Object -Last 15 | ForEach-Object { Write-Host "::error::test output: $_" } }
+        }
+    }
+    $ErrorActionPreference = 'Stop'
     Pop-Location
     if ($c) { Write-Host "check: FAILED in $($r[0])" -ForegroundColor Red; exit 1 }
 }

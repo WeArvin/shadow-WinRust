@@ -238,6 +238,13 @@ mod tests {
     }
 
     #[test]
+    fn block_list_has_no_unity_domains() {
+        // Unity Editor/services and ad testing must keep working on a dev machine
+        assert!(!BLOCK.iter().any(|d| d.contains("unity3d.com") || d.contains("unity.com")));
+        assert!(!hosts_block().contains("unityads"));
+    }
+
+    #[test]
     fn block_list_is_clean() {
         let mut seen = std::collections::HashSet::new();
         for d in BLOCK {

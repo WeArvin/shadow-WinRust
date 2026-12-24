@@ -167,7 +167,7 @@ fn scan_files() -> Vec<(String, Option<String>)> {
             if ext != "txt" && ext != "rhai" {
                 return None;
             }
-            let name = (ext == "rhai").then(|| fs::read_to_string(&p).ok().and_then(|t| script::header(&t, "name").map(str::to_string))).flatten();
+            let name = (ext == "rhai").then(|| fs::read_to_string(&p).ok().and_then(|t| script::header(&t, "name").map(|n| mods::clean_display(n, 64)))).flatten();
             Some((file, name))
         })
         .collect()

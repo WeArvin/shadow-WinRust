@@ -32,7 +32,7 @@ impl Data {
         let (used, total) = (self.sys.used_memory(), self.sys.total_memory().max(1));
         self.mem_pct = (100.0 * used as f64 / total as f64) as f32;
         let cores = self.sys.cpus().len().max(1) as f32;
-        let cur: HashMap<u32, f32> = self.sys.processes().values().map(|p| (p.pid().as_u32(), p.cpu_usage() / cores)).collect();
+        let cur: HashMap<(u32, u64), f32> = self.sys.processes().values().map(|p| ((p.pid().as_u32(), p.start_time()), p.cpu_usage() / cores)).collect();
         self.ema.retain(|k, _| cur.contains_key(k));
         let ema = (1.0 - (-dt / EMA_SECS).exp()) as f32;
         for (k, v) in &cur {
@@ -98,7 +98,7 @@ impl Data {
             let pid = p.pid().as_u32();
             let exe = p.exe().map(|e| e.display().to_string()).filter(|e| !e.is_empty());
             let parent = p.parent().and_then(|pp| self.sys.process(pp)).map(|x| x.name().to_string_lossy().into_owned());
-            let entry = self.susp_info.entry(pid).or_insert((0, 0));
+            let entry = self.susp_info.entry((pid, p.start_time())).or_insert((0, 0));
             if self.secs >= entry.1 {
                 // «файла нет» подтверждаем двумя проверками подряд (через 3 с), иначе проверяем раз в минуту
                 let missing = exe.as_deref().is_some_and(suspect::file_missing);
@@ -119,7 +119,7 @@ impl Data {
         self.susp_info.retain(|k, _| cur.contains_key(k));
 
         // ---- список процессов ----
-        let old_titles: HashMap<u32, String> = self.procs.iter().filter_map(|p| p.title.clone().map(|t| (p.pid, t))).collect();
+        let old_titles: HashMap<(u32, u64), String> = self.procs.iter().filter_map(|p| p.title.clone().map(|t| ((p.pid, p.start), t))).collect();
         let user_cache = &mut self.user_cache;
         let procs: Vec<Proc> = self
             .sys
@@ -130,21 +130,22 @@ impl Data {
                 let d = p.disk_usage();
                 Proc {
                     pid,
+                    start: p.start_time(),
                     ppid: p.parent().map_or(0, |x| x.as_u32()),
                     name: p.name().to_string_lossy().into_owned(),
                     exe: p.exe().map(|e| e.display().to_string()).filter(|e| !e.is_empty()),
-                    cpu: cur.get(&pid).copied().unwrap_or(0.0),
-                    avg: self.ema.get(&pid).copied().unwrap_or(0.0),
+                    cpu: cur.get(&(pid, p.start_time())).copied().unwrap_or(0.0),
+                    avg: self.ema.get(&(pid, p.start_time())).copied().unwrap_or(0.0),
                     mem: p.memory(),
                     commit: p.virtual_memory(), // sysinfo reads PrivateUsage there on Windows
                     disk: if first { 0.0 } else { (d.read_bytes + d.written_bytes) as f64 / dt },
                     net: self.net.get(&pid).copied().unwrap_or(0.0),
                     gpu: self.sample.gpu_by_pid.get(&pid).copied().unwrap_or(0.0),
                     reasons: reasons.get(&pid).cloned().unwrap_or_default(),
-                    user: user_cache.entry(pid).or_insert_with(|| sys::process_user(pid).unwrap_or_else(|| t!("СИСТЕМА", "SYSTEM", ja: "SYSTEM", pt: "SYSTEM", zh: "SYSTEM", tw: "SYSTEM", uk: "СИСТЕМА").into())).clone(),
+                    user: user_cache.entry((pid, p.start_time())).or_insert_with(|| sys::process_user(pid).unwrap_or_else(|| t!("СИСТЕМА", "SYSTEM", ja: "SYSTEM", pt: "SYSTEM", zh: "SYSTEM", tw: "SYSTEM", uk: "СИСТЕМА").into())).clone(),
                     title: match &titles {
                         Some(t) => t.get(&pid).cloned(),
-                        None => old_titles.get(&pid).cloned(),
+                        None => old_titles.get(&(pid, p.start_time())).cloned(),
                     },
                 }
             })
@@ -251,7 +252,7 @@ impl Data {
 
         // ---- правила ----
         let notes = self.apply_rules(step);
-        self.rule_cnt.retain(|(_, pid), _| cur.contains_key(pid));
+        self.rule_cnt.retain(|(_, pid, start), _| cur.contains_key(&(*pid, *start)));
 
         // ---- история: одна запись в минуту ----
         if !first {

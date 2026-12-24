@@ -83,12 +83,12 @@ pub fn parse(b: &mut [u8]) -> Option<(u64, Rec)> {
         } else if ty == 0x80 {
             // Size is the unnamed stream only; disk space is every stream: Compact OS keeps the data in a named one (#1570)
             let main = rd(b, o + 0x09, 1)? == 0;
-            if !nonres { if main { logical += rd(b, o + 0x10, 4)?; } }
+            if !nonres { if main { logical = logical.saturating_add(rd(b, o + 0x10, 4)?); } }
             else if rd(b, o + 0x10, 8)? == 0 {
                 // compressed or sparse: 0x28 also counts the holes, what is really taken is at 0x40
                 let holes = rd(b, o + 0x0C, 2)? & 0x8001 != 0;
-                alloc += rd(b, o + if holes { 0x40 } else { 0x28 }, 8)?;
-                if main { logical += rd(b, o + 0x30, 8)?; }
+                alloc = alloc.saturating_add(rd(b, o + if holes { 0x40 } else { 0x28 }, 8)?);
+                if main { logical = logical.saturating_add(rd(b, o + 0x30, 8)?); }
             }
         }
         o += len;
@@ -103,8 +103,8 @@ pub fn merge(recs: &mut HashMap<u32, Rec>, id: u32, r: Rec) {
             let e = o.into_mut();
             if e.name.is_empty() { e.name = r.name; e.parent = r.parent; }
             e.dir |= r.dir;
-            e.alloc += r.alloc;
-            e.logical += r.logical;
+            e.alloc = e.alloc.saturating_add(r.alloc);
+            e.logical = e.logical.saturating_add(r.logical);
         }
     }
 }
@@ -114,6 +114,12 @@ struct Volume(HANDLE);
 
 impl Drop for Volume {
     fn drop(&mut self) { unsafe { CloseHandle(self.0) }; }
+}
+
+/// A crafted or corrupt volume must not talk us into a giant allocation or a slice panic (A3-11):
+/// NTFS record sizes are one of these, cluster sizes a power of two up to 2 MiB.
+fn sane_geometry(rs: usize, cl: u64) -> bool {
+    matches!(rs, 512 | 1024 | 2048 | 4096) && cl.is_power_of_two() && (512..=2 << 20).contains(&cl)
 }
 
 pub fn scan(drive: char) -> Result<HashMap<u32, Rec>, String> {
@@ -126,7 +132,7 @@ pub fn scan(drive: char) -> Result<HashMap<u32, Rec>, String> {
     let ok = unsafe { DeviceIoControl(h.0, FSCTL_GET_NTFS_VOLUME_DATA, ptr::null(), 0, &mut vd as *mut _ as _, size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32, &mut n, ptr::null_mut()) };
     if ok == 0 { return Err(tf!("{0}: не NTFS (код {1})", "{0}: is not NTFS (error {1})", ja: "{0}: は NTFS ではありません (エラー {1})", pt: "{0}: não é NTFS (erro {1})", zh: "{0}: 不是 NTFS（错误 {1}）", es: "{0}: no es NTFS (error {1})", de: "{0}: ist nicht NTFS (Fehler {1})", tr: "{0}: NTFS değil (hata {1})", tw: "{0}: 不是 NTFS（錯誤 {1}）", uk: "{0}: не NTFS (код {1})", drive, unsafe { GetLastError() })); }
     let (rs, cl) = (vd.BytesPerFileRecordSegment as usize, vd.BytesPerCluster as u64);
-    if rs == 0 { return Err(t!("размер записи MFT равен нулю", "the MFT record size is zero", tw: "MFT 記錄大小為零", zh: "MFT 记录大小为零", uk: "розмір запису MFT дорівнює нулю").to_string()); }
+    if !sane_geometry(rs, cl) { return Err(t!("неправдоподобная геометрия тома NTFS", "implausible NTFS volume geometry", tw: "NTFS 磁碟區幾何參數不合理", uk: "неправдоподібна геометрія тому NTFS").to_string()); }
     // Record 0 is $MFT itself: its data runs say where the whole table lives, then we read it in big chunks.
     let mut out = vec![0u8; 12 + rs];
     let inp = NTFS_FILE_RECORD_INPUT_BUFFER { FileReferenceNumber: 0 };
@@ -137,14 +143,16 @@ pub fn scan(drive: char) -> Result<HashMap<u32, Rec>, String> {
     let runs = data_runs(&rec0).ok_or_else(|| t!("в записи $MFT нет потоков $DATA", "no $DATA runs in the $MFT record", ja: "$MFT レコードに $DATA のランがありません", pt: "não há runs $DATA no registro $MFT", zh: "$MFT 记录里没有 $DATA 数据运行", es: "el registro de $MFT no tiene tramos de $DATA", de: "keine $DATA-Läufe im $MFT-Eintrag", tr: "$MFT kaydında $DATA akışı yok", tw: "$MFT 記錄中沒有 $DATA 資料區段", uk: "у записі $MFT немає потоків $DATA").to_string())?;
     if vd.MftValidDataLength <= 0 { return Err(t!("размер таблицы MFT равен нулю", "the MFT valid data length is zero", tw: "MFT 有效資料長度為零", uk: "розмір таблиці MFT дорівнює нулю").to_string()); }
     let mut left = vd.MftValidDataLength as u64; // bytes of the table still to read
-    let mut recs = HashMap::with_capacity(left as usize / rs / 2);
+    let mut recs = HashMap::with_capacity((left as usize / rs / 2).min(1 << 20)); // cap the hint: MftValidDataLength is volume-controlled (A3-11)
     let (mut idx, mut buf) = (0u32, vec![0u8; 4 << 20]);
     let (mut seen, mut magic) = (0u32, 0u32);
     for (lcn, clusters) in runs {
-        let mut len = (clusters * cl).min(left);
+        let Some(run_len) = clusters.checked_mul(cl) else { continue }; // crafted run: skip, never wrap (A3-11)
+        let mut len = run_len.min(left);
         left -= len;
-        if lcn == 0 { idx += (len / rs as u64) as u32; continue; } // sparse hole
-        let mut pos = (lcn * cl) as i64;
+        if lcn == 0 { idx = idx.saturating_add((len / rs as u64) as u32); continue; } // sparse hole
+        let Some(start) = lcn.checked_mul(cl).and_then(|v| i64::try_from(v).ok()) else { continue };
+        let mut pos = start;
         while len > 0 {
             let want = len.min(buf.len() as u64) as usize;
             let mut got = 0u32;
@@ -154,7 +162,7 @@ pub fn scan(drive: char) -> Result<HashMap<u32, Rec>, String> {
                 seen += 1;
                 magic += (&c[..4] == b"FILE") as u32;
                 if let Some((base, r)) = parse(c) { merge(&mut recs, if base == 0 { idx } else { base as u32 }, r); }
-                idx += 1;
+                idx = idx.saturating_add(1);
             }
             pos += want as i64;
             len -= want as u64;
@@ -190,10 +198,10 @@ pub fn totals(recs: &HashMap<u32, Rec>, logical: bool) -> HashMap<u32, u64> {
     for (&id, r) in recs {
         let s = if logical { r.logical } else { r.alloc };
         if s == 0 || id == ROOT || id == 8 { continue; } // 8 = $BadClus, a sparse file that claims the whole volume
-        *tot.entry(id).or_default() += s;
+        let e = tot.entry(id).or_default(); *e = e.saturating_add(s);
         let mut p = r.parent;
         for _ in 0..128 { // the cap also breaks parent cycles
-            *tot.entry(p).or_default() += s;
+            let e = tot.entry(p).or_default(); *e = e.saturating_add(s);
             if p == ROOT { break; }
             p = match recs.get(&p) { Some(x) => x.parent, None => break };
         }
@@ -203,7 +211,7 @@ pub fn totals(recs: &HashMap<u32, Rec>, logical: bool) -> HashMap<u32, u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{data_runs, parse};
+    use super::{data_runs, parse, sane_geometry};
 
     fn make_record_with_filename(name_len_units: u8, actual_utf16: &str, attr_value_len: u32, extra_after: &[u8]) -> Vec<u8> {
         let mut rec = vec![0u8; 512];
@@ -237,6 +245,17 @@ mod tests {
         let used = (end + 8) as u32;
         rec[0x18..0x1C].copy_from_slice(&used.to_le_bytes());
         rec
+    }
+
+    #[test]
+    fn crafted_geometry_is_rejected() {
+        assert!(sane_geometry(1024, 4096));
+        assert!(!sane_geometry(0, 4096));
+        assert!(!sane_geometry(3, 4096));
+        assert!(!sane_geometry(1 << 30, 4096));
+        assert!(!sane_geometry(1024, 0));
+        assert!(!sane_geometry(1024, 1000));
+        assert!(!sane_geometry(1024, 1 << 40));
     }
 
     #[test]

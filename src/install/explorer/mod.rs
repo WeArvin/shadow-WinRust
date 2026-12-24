@@ -91,9 +91,9 @@ pub(crate) fn rx_install() -> Result<(), String> {
         ).into());
         return Ok(());
     }
-    if !bar_dir().join("topbar.exe").is_file() {
-        return Err(t!("сначала установите topbar: без него после отключения Explorer не будет панели", "install topbar first: without it there will be no bar after Explorer is disabled", ja: "先に topbar をインストールしてください。ないとエクスプローラーを無効にした後にバーがなくなります", pt: "instale a topbar primeiro: sem ela não haverá barra depois que o Explorer for desativado", zh: "请先安装 topbar：否则禁用 Explorer 后将没有任务栏", es: "instala primero la topbar: sin ella no habrá barra cuando se desactive el Explorador", de: "Installieren Sie zuerst topbar: Ohne topbar gibt es nach dem Deaktivieren des Explorers keine Leiste", fr: "installez d’abord topbar : sans lui, aucune barre ne sera disponible après la désactivation de l’Explorateur", tr: "önce üst çubuğu yükleyin: Bu yükleme olmazsa, Explorer devre dışı bırakıldıktan sonra çubuğa veda etmeniz gerekecek", tw: "請先安裝 topbar：否則停用檔案總管後將沒有工作列", uk: "спочатку встановіть topbar: без неї після вимкнення Провідника не буде панелі").into());
-    }
+    // A1-01: existence of topbar.exe is not enough — a failed topbar install can leave the file behind.
+    // The bar must be autostarted and actually running before anything here can end Explorer.
+    topbar_ready()?;
     // An older installation may already have applied the tweaks without saving the originals.
     let has_snapshot = AUTO_RESTART_SHELL.load(trim_read)?.is_some();
     let setup_pending = trim_read(RX_SETUP_PENDING)? == Some(1);
@@ -221,10 +221,17 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
     // Complete the shell hand-off even if a service failed to return to its saved state.
     service_restore?;
     let _ = fs::remove_file(start_lnk("Rust Explorer"));
-    let remove_snapshot = run("reg", &["delete", RX_STATE, "/f"]);
-    if has_snapshot {
-        remove_snapshot?;
+    if crate::task::exists("rs-overlay") {
+        return Err(t!("задача rs-overlay не удалена", "the rs-overlay task was not deleted", tw: "rs-overlay 工作未被刪除").into());
     }
-    let _ = fs::remove_dir_all(rx_dir());
-    Ok(())
+    // A1-04: the state key and the folder go last and their failure is reported, not success:
+    // leftovers() keys on both, so a retry stays possible and updater_sync keeps the recovery state.
+    if i18n::reg::exists(RX_STATE, None) {
+        run("reg", &["delete", RX_STATE, "/f"])?;
+    }
+    match fs::remove_dir_all(rx_dir()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", rx_dir().display())),
+    }
 }

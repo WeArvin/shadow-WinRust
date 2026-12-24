@@ -11,16 +11,23 @@ pub(crate) fn staged(src: &Path) -> Result<(), String> {
     Err(tf!("{}: распакованного файла нет, возможно, его удалил антивирус", "{}: the unpacked file is gone, an antivirus may have removed it", ja: "{}: 展開したファイルがありません。ウイルス対策ソフトが削除した可能性があります", pt: "{}: o arquivo descompactado sumiu; talvez um antivírus o tenha removido", zh: "{}：解压的文件不见了，可能已被杀毒软件删除", es: "{}: el archivo desempaquetado ya no está; puede que un antivirus lo haya eliminado", de: "{}: Die entpackte Datei fehlt; möglicherweise hat ein Antivirenprogramm sie entfernt", fr: "{} : le fichier décompressé a disparu ; un antivirus l’a peut-être supprimé", tr: "{}: çıkarılan dosya yok; bir antivirüs programı onu silmiş olabilir", tw: "{}：解壓縮的檔案不見了，可能已被防毒軟體刪除", uk: "{}: розпакованого файлу немає, можливо, його видалив антивірус", src.display()))
 }
 
+/// Copies and flushes to disk: the copy is the installed exe from this moment, so a power cut must not leave a
+/// truncated one behind a version marker that already calls it current (A1-14).
+fn copy_synced(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::copy(src, dst)?;
+    fs::OpenOptions::new().write(true).open(dst)?.sync_all()
+}
+
 /// Copies over an exe that was just killed: taskkill returns before Windows (or an antivirus scan) releases the file, so retry ~6 s.
 pub(crate) fn put(src: &Path, dst: &Path) -> Result<(), String> {
     staged(src)?;
-    let mut r = fs::copy(src, dst).map(|_| ());
+    let mut r = copy_synced(src, dst);
     for _ in 0..30 {
         if !matches!(&r, Err(e) if e.raw_os_error() == Some(32) || e.raw_os_error() == Some(5)) {
             break;
         }
         thread::sleep(Duration::from_millis(200));
-        r = fs::copy(src, dst).map(|_| ());
+        r = copy_synced(src, dst);
     }
     // the source can also go while the copy is retried
     r.map_err(|e| staged(src).err().unwrap_or_else(|| format!("{}: {e}", dst.display())))

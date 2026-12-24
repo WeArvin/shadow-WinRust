@@ -1,4 +1,5 @@
 use std::ptr::null_mut;
+use super::identity::{ProcId, is_critical, is_protected, verified};
 use winapi::um::{
     handleapi::CloseHandle,
     processthreadsapi::{GetPriorityClass, OpenProcess, SetPriorityClass},
@@ -30,6 +31,7 @@ pub static PRIORITIES: std::sync::LazyLock<[(&'static str, u32); 5]> = std::sync
     (t!("Высокий", "High", ja: "高", pt: "Alta", zh: "高", es: "Alta", de: "Hoch", fr: "Élevée", tr: "Yüksek", tw: "高", uk: "Високий"), HIGH_PRIORITY_CLASS),
 ]);
 
+#[cfg(test)]
 pub fn set_priority(pid: u32, class: u32) -> bool {
     with_proc(pid, PROCESS_SET_INFORMATION, |h| unsafe { SetPriorityClass(h, class) != 0 }).unwrap_or(false)
 }
@@ -39,29 +41,25 @@ pub fn priority_name(pid: u32) -> String {
     PRIORITIES.iter().find(|p| p.1 == c).map_or("—".into(), |p| p.0.into())
 }
 
-/// Return true only when a running process's priority was successfully changed.
-/// Verify the image name and query/set through one handle: a process can exit
-/// and its PID can be reused between collecting the process list and this call.
-pub fn ensure_priority(pid: u32, expected_name: &str, class: u32) -> bool {
-    with_proc(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, |h| unsafe {
-        let mut path = vec![0u16; 32768];
-        let mut len = path.len() as u32;
-        if winapi::um::winbase::QueryFullProcessImageNameW(h, 0, path.as_mut_ptr(), &mut len) == 0 {
-            return false;
-        }
-        let path = String::from_utf16_lossy(&path[..len as usize]);
-        let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
-        if name.to_lowercase() != expected_name.to_lowercase() {
-            return false;
-        }
+/// Automatic priority rules: verify identity through the handle (A3-22) and never
+/// throttle a protected process (sshd/Tailscale/Unity/Bee, A3-25).
+pub fn ensure_priority_id(id: &ProcId, class: u32) -> bool {
+    if is_protected(&id.name) {
+        return false;
+    }
+    verified(id, PROCESS_SET_INFORMATION, |h| unsafe {
         let current = GetPriorityClass(h);
         current != 0 && current != class && SetPriorityClass(h, class) != 0
     }).unwrap_or(false)
 }
 
+pub fn set_priority_id(id: &ProcId, class: u32) -> bool {
+    verified(id, PROCESS_SET_INFORMATION, |h| unsafe { SetPriorityClass(h, class) != 0 }).unwrap_or(false)
+}
+
 /// `half = true` — только первая половина логических ядер, иначе все.
-pub fn set_affinity(pid: u32, half: bool) -> bool {
-    with_proc(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe {
+pub fn set_affinity_id(id: &ProcId, half: bool) -> bool {
+    verified(id, PROCESS_SET_INFORMATION, |h| unsafe {
         let (mut pm, mut sm) = (0usize, 0usize);
         if GetProcessAffinityMask(h, &mut pm, &mut sm) == 0 {
             return false;
@@ -102,8 +100,11 @@ unsafe extern "system" {
     fn NtResumeProcess(h: HANDLE) -> i32;
 }
 
-pub fn suspend(pid: u32, on: bool) -> bool {
-    with_proc(pid, 0x0800 /*PROCESS_SUSPEND_RESUME*/, |h| unsafe {
+pub fn suspend_id(id: &ProcId, on: bool) -> bool {
+    if on && is_critical(&id.name) {
+        return false;
+    }
+    verified(id, 0x0800 /*PROCESS_SUSPEND_RESUME*/, |h| unsafe {
         (if on { NtSuspendProcess(h) } else { NtResumeProcess(h) }) >= 0
     })
     .unwrap_or(false)
@@ -111,7 +112,7 @@ pub fn suspend(pid: u32, on: bool) -> bool {
 
 
 /// Режим эффективности: низкий приоритет + энергосбережение (EcoQoS). `on = false` возвращает обычный режим.
-pub fn set_efficiency(pid: u32, on: bool) -> bool {
+pub fn set_efficiency_id(id: &ProcId, on: bool) -> bool {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetProcessInformation(h: HANDLE, class: i32, info: *const std::ffi::c_void, size: u32) -> i32;
@@ -123,17 +124,17 @@ pub fn set_efficiency(pid: u32, on: bool) -> bool {
         state: u32,
     }
     // приоритет до включения режима: его и возвращаем
-    static BEFORE: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
-    with_proc(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe {
+    static BEFORE: std::sync::Mutex<Vec<((u32, u64), u32)>> = std::sync::Mutex::new(Vec::new()); // (pid,start): a reused PID must not inherit a priority
+    verified(id, PROCESS_SET_INFORMATION, |h| unsafe {
         // control = 0 при выключении: троттлинг снова решает Windows (control = 1, state = 0 запретил бы его)
         let t = Throttle { version: 1, control: on as u32 /*EXECUTION_SPEED*/, state: on as u32 };
         let a = SetProcessInformation(h, 4 /*ProcessPowerThrottling*/, &t as *const _ as *const _, std::mem::size_of::<Throttle>() as u32) != 0;
         let mut before = BEFORE.lock().unwrap();
-        let found = before.iter().position(|b| b.0 == pid);
+        let found = before.iter().position(|b| b.0 == id.key());
         let old = found.map(|i| before.swap_remove(i).1);
         let class = if on {
             let now = old.unwrap_or_else(|| GetPriorityClass(h));
-            before.push((pid, now));
+            before.push((id.key(), now));
             IDLE_PRIORITY_CLASS
         } else {
             old.filter(|&c| c != 0).unwrap_or(NORMAL_PRIORITY_CLASS)
@@ -175,8 +176,11 @@ pub fn process_user(pid: u32) -> Option<String> {
 }
 
 
-/// Завершает процесс (TerminateProcess).
-pub fn kill(pid: u32) -> bool {
+/// Завершает процесс (TerminateProcess) — только тот самый, что назван в `id` (A3-22).
+pub fn kill_id(id: &ProcId) -> bool {
     use winapi::um::{processthreadsapi::TerminateProcess, winnt::PROCESS_TERMINATE};
-    with_proc(pid, PROCESS_TERMINATE, |h| unsafe { TerminateProcess(h, 1) != 0 }).unwrap_or(false)
+    if is_critical(&id.name) {
+        return false;
+    }
+    verified(id, PROCESS_TERMINATE, |h| unsafe { TerminateProcess(h, 1) != 0 }).unwrap_or(false)
 }

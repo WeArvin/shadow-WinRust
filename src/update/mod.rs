@@ -12,7 +12,7 @@ pub(crate) mod schedule;
 mod swap;
 use engine::{ReleaseConfig, ReleaseTransport, apply_targets, check_release, combine_outcomes, available_version, needs_update};
 use i18n::install::{ARP_KEY as ARP, autoupdate_enabled, home, self_exe, version_file};
-use manifest::{marker_outdated, sha256_hex, ver};
+use manifest::{marker_outdated, sha256_hex, stage2_via_self, ver};
 
 /// The owner's ed25519 public key (`winrust-sign keygen`). The private half never enters the repository.
 const KEY: &str = include_str!("../../update-key.pub");
@@ -39,7 +39,7 @@ pub(crate) use settings::{
 };
 pub(crate) use release_targets::StaleCheck;
 pub(crate) use watch::{
-    NEWER, autoupdate_watch, current, internet_online, look_for_update,
+    NEWER, autoupdate_watch, autoupdate_watch_handoff, current, internet_online, look_for_update,
 };
 #[cfg(debug_assertions)]
 pub(crate) use watch::autoupdate_watch_debug;

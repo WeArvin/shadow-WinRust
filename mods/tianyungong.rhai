@@ -1,7 +1,7 @@
 // name: 西螺天云宮萬年曆
 // author: eric2100
 // description: R5.2.1 · Offline lunar calendar, reminders and clock previews with shortcuts and 13 UI languages
-// permissions:
+// permissions: widget
 
 // Calendar facts from eric2100/TianYunGong-Calendar v5.0.0 (6tail lunar_python 1.5.0).
 // Taiwan observances vary by temple. Birthdays follow non-leap months only.

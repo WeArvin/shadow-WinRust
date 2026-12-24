@@ -4,7 +4,7 @@ use winapi::um::{
     handleapi::CloseHandle,
     winnt::{HANDLE, PROCESS_QUERY_LIMITED_INFORMATION},
 };
-use super::{wide, process::with_proc};
+use super::wide;
 
 #[link(name = "shell32")]
 unsafe extern "system" {
@@ -20,7 +20,12 @@ pub fn is_admin() -> bool {
 /// с правами администратора и без окна UAC. false — задачи нет или она не запустилась.
 pub fn run_elevated_task() -> bool {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("schtasks").args(["/run", "/tn", "rtaskmgr"]).creation_flags(0x0800_0000).status().is_ok_and(|s| s.success())
+    let exe = winrust_common::launch::system_program("schtasks.exe");
+    let dir = std::path::Path::new(&exe).parent().map(|p| p.to_path_buf());
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(["/run", "/tn", "rtaskmgr"]).creation_flags(0x0800_0000);
+    if let Some(d) = dir { cmd.current_dir(d); }
+    cmd.status().is_ok_and(|s| s.success())
 }
 
 /// Запускает себя заново с запросом UAC и аргументами `args`. true — пользователь согласился.
@@ -63,8 +68,7 @@ pub(super) fn spawn_past_ifeo(exe: &str, cmdline: &str) -> Result<HANDLE, u32> {
 /// Без прав администратора Taskmgr.exe не стартует (ERROR_ELEVATION_REQUIRED): тогда просим UAC для себя
 /// с `--real-taskmgr` и делаем это уже оттуда; `elevate` = false не даёт этому зациклиться.
 pub fn start_real_taskmgr(args: &str, elevate: bool) -> bool {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let exe = format!(r"{root}\System32\Taskmgr.exe");
+    let exe = winrust_common::launch::system_program("Taskmgr.exe");
     match spawn_past_ifeo(&exe, &format!("\"{exe}\" {args}")) {
         Ok(h) => {
             unsafe { CloseHandle(h) };
@@ -105,9 +109,11 @@ pub fn run_task(cmd: &str) -> bool {
 // ---------- запуск с обычными правами ----------
 /// Запускает `cmdline` с токеном процесса-донора из нашего сеанса (sihost.exe: есть всегда и работает без повышения).
 /// Иначе программа, закрытая профилем и запущенная обратно отсюда, унаследовала бы права администратора.
-pub fn run_unelevated(donors: &[u32], cmdline: &str) -> bool {
+/// The donor's identity, session and user are re-verified (A3-25), and the child gets the
+/// donor user's environment block, not this elevated process's environment.
+pub fn run_unelevated(donors: &[super::identity::ProcId], cmdline: &str) -> bool {
     use winapi::um::{
-        processthreadsapi::{OpenProcessToken, PROCESS_INFORMATION, ProcessIdToSessionId, STARTUPINFOW},
+        processthreadsapi::{OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW},
         securitybaseapi::DuplicateTokenEx,
         winnt::{SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, MAXIMUM_ALLOWED},
     };
@@ -115,14 +121,19 @@ pub fn run_unelevated(donors: &[u32], cmdline: &str) -> bool {
     unsafe extern "system" {
         fn CreateProcessWithTokenW(tok: HANDLE, logon: u32, app: *const u16, cmd: *mut u16, flags: u32, env: *mut std::ffi::c_void, dir: *const u16, si: *mut STARTUPINFOW, pi: *mut PROCESS_INFORMATION) -> i32;
     }
-    let mut mine = 0u32;
-    unsafe { ProcessIdToSessionId(std::process::id(), &mut mine) };
-    for &pid in donors {
-        let mut s = u32::MAX;
-        if unsafe { ProcessIdToSessionId(pid, &mut s) } == 0 || s != mine {
+    #[link(name = "userenv")]
+    unsafe extern "system" {
+        fn CreateEnvironmentBlock(env: *mut *mut std::ffi::c_void, tok: HANDLE, inherit: i32) -> i32;
+        fn DestroyEnvironmentBlock(env: *mut std::ffi::c_void) -> i32;
+    }
+    for donor in donors {
+        if !donor.name.eq_ignore_ascii_case("sihost.exe")
+            || super::identity::session_of(donor.pid).is_none_or(|s| Some(s) != super::identity::own_session())
+            || !super::identity::same_user(donor)
+        {
             continue;
         }
-        let ok = with_proc(pid, PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe {
+        let ok = super::identity::verified(donor, PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe {
             let mut tok: HANDLE = null_mut();
             if OpenProcessToken(h, TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &mut tok) == 0 {
                 return false;
@@ -133,15 +144,21 @@ pub fn run_unelevated(donors: &[u32], cmdline: &str) -> bool {
             if !dup {
                 return false;
             }
+            let mut env: *mut std::ffi::c_void = null_mut();
+            if CreateEnvironmentBlock(&mut env, prim, 0) == 0 {
+                CloseHandle(prim);
+                return false; // never fall back to inheriting the admin environment
+            }
             let mut si: STARTUPINFOW = std::mem::zeroed();
-            si.cb = size_of::<STARTUPINFOW>() as u32;
+            si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let mut cmd = wide(cmdline);
-            let r = CreateProcessWithTokenW(prim, 0, std::ptr::null(), cmd.as_mut_ptr(), 0x0400 /*CREATE_UNICODE_ENVIRONMENT*/, null_mut(), std::ptr::null(), &mut si, &mut pi) != 0;
+            let r = CreateProcessWithTokenW(prim, 0, std::ptr::null(), cmd.as_mut_ptr(), 0x0400 /*CREATE_UNICODE_ENVIRONMENT*/, env, std::ptr::null(), &mut si, &mut pi) != 0;
             if r {
                 CloseHandle(pi.hProcess);
                 CloseHandle(pi.hThread);
             }
+            DestroyEnvironmentBlock(env);
             CloseHandle(prim);
             r
         });
@@ -151,4 +168,3 @@ pub fn run_unelevated(donors: &[u32], cmdline: &str) -> bool {
     }
     false
 }
-

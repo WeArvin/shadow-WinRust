@@ -22,6 +22,19 @@ pub(super) fn is_standalone_updater() -> bool {
     me.is_some() && me == upd
 }
 
+pub(super) fn running_is_self_exe() -> bool {
+    let me = env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    me.is_some() && me == self_exe().canonicalize().ok()
+}
+
+/// A1-02: a newer WinRust.exe is on disk than this running image (the swap renamed us to `.old`):
+/// the watcher must hand over to it instead of running the old updater code until reboot. The
+/// running-exe check keeps a lying/ahead version.txt from respawning the same image forever.
+pub(super) fn self_swapped_under_us() -> bool {
+    !running_is_self_exe()
+        && fs::read_to_string(version_file()).ok().is_some_and(|v| marker_outdated(current(), &v))
+}
+
 pub(super) fn probe() -> Result<Option<String>, String> {
     if !i18n::install::RELEASES_FIT_CPU {
         return Err(i18n::install::no_release_for_cpu());
@@ -80,7 +93,8 @@ pub(crate) fn updater_sync() {
     }
 }
 
-/// Switches between silent auto-install (default) and notify-only (popup with Not now / Update now).
+/// Switches between silent auto-install and notify-only (popup with Not now / Update now).
+/// Fresh installs default to notify-only (seeded in `enable`); silent is an explicit opt-in.
 pub(crate) fn set_notify_only(on: bool) -> Result<String, String> {
     run("reg", &["add", ARP, "/v", "AutoUpdateNotifyOnly", "/t", "REG_DWORD", "/d", if on { "1" } else { "0" }, "/f"])?;
     let msg = if on {
@@ -161,6 +175,10 @@ pub(super) fn register_watch_task() -> Result<(), String> {
 }
 
 pub(super) fn enable() -> Result<(), String> {
+    // Fork hardening: a fresh install defaults to notify-only auto-update (ask before installing),
+    // not silent SYSTEM installs. Seeded once, only when no installed self/marker exists yet and the
+    // user has never chosen; existing installs keep their current behaviour until they toggle it.
+    let fresh = !self_exe().is_file() && !version_file().is_file();
     let me = env::current_exe().map_err(|e| e.to_string())?;
     fs::create_dir_all(home()).map_err(|e| e.to_string())?;
     let same = me.canonicalize().ok().zip(self_exe().canonicalize().ok()).is_some_and(|(a, b)| a == b);
@@ -172,7 +190,7 @@ pub(super) fn enable() -> Result<(), String> {
         let marker = version_file();
         let existing = fs::read_to_string(&marker).ok();
         if existing.as_deref().is_none_or(|s| s.trim().is_empty() || marker_outdated(s, current())) {
-            soft("version.txt", fs::write(&marker, current()).map_err(|e| e.to_string()));
+            soft("version.txt", swap::write_marker(&marker, current()));
         }
     }
     let exe = self_exe().display().to_string();
@@ -183,6 +201,9 @@ pub(super) fn enable() -> Result<(), String> {
     }
     if let Some(v) = &newer {
         sync_arp_version(v); // the loop above wrote this older copy's version
+    }
+    if fresh && i18n::reg::get_dword(ARP, "AutoUpdateNotifyOnly").is_none() {
+        soft("AutoUpdateNotifyOnly", run("reg", &["add", ARP, "/v", "AutoUpdateNotifyOnly", "/t", "REG_DWORD", "/d", "1", "/f"]));
     }
     sync_updater_presence(&me);
     if !autoupdate_enabled() {

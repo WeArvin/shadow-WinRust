@@ -31,6 +31,9 @@ const JUNK: [&str; 6] = [
 /// The most a service reads of one query. Exclusions that do not fit are applied to its reply only.
 pub const REQUEST_MAX: usize = 4096;
 
+/// The most a client reads of one reply; the service truncates at the same bound (A3-16).
+pub const REPLY_MAX: usize = 8 << 20;
+
 pub fn pipe_name(d: char) -> String {
     format!("\\\\.\\pipe\\rs-search-{d}")
 }
@@ -67,7 +70,10 @@ pub fn ask(d: char, q: &str) -> Option<io::Result<String>> {
         loop {
             match p.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => out.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    if out.len() + n > REPLY_MAX { return Err(io::Error::new(io::ErrorKind::InvalidData, "search reply too large")); }
+                    out.extend_from_slice(&chunk[..n]);
+                }
                 // the server ends its reply by hanging up: BROKEN_PIPE (109) / NOT_CONNECTED (233) is EOF
                 Err(e) if matches!(e.raw_os_error(), Some(109 | 233)) => break,
                 Err(e) => return Err(e),

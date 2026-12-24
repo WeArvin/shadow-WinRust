@@ -1,16 +1,14 @@
 use super::*;
 
-/// Leftovers of earlier swaps whose program has exited since.
+/// Leftovers of earlier swaps whose program has exited since. A `.old` with no target beside it is restored, not
+/// deleted: a crash between the swap's two renames left it as the only working copy (A1-14, `swap::sweep_leftovers`).
 pub(super) fn sweep() {
     let names = PAYLOAD.iter().map(|(n, _)| *n).chain(["WinRust.exe"]);
-    let dirs: Vec<PathBuf> = names.flat_map(targets).filter_map(|t| t.parent().map(Path::to_path_buf)).collect();
-    for d in dirs {
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-            let n = e.file_name().to_string_lossy().to_lowercase();
-            if n.contains(".exe.old") || n.ends_with(".exe.new") {
-                let _ = fs::remove_file(e.path());
-            }
-        }
+    let mut dirs: Vec<PathBuf> = names.flat_map(targets).filter_map(|t| t.parent().map(Path::to_path_buf)).collect();
+    dirs.sort();
+    dirs.dedup();
+    for d in &dirs {
+        swap::sweep_leftovers(d);
     }
     let _ = fs::remove_dir_all(home().join("update")); // legacy fixed staging dir
 }
@@ -89,21 +87,20 @@ pub(crate) fn autoupdate(approved: Option<&str>) -> Result<String, String> {
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     let r = check(&work, approved);
-    let swapped_self = r.as_ref().is_ok_and(|m| m.contains("WinRust.exe"));
-    if swapped_self {
-        if let Ok(v) = fs::read_to_string(version_file()) {
-            sync_arp_version(&v);
-        }
+    // A1-02: stage 2 is decided from the markers on disk, not from stage 1's message text. A partial
+    // run that swapped WinRust.exe but failed another file leaves version.txt behind; the later run
+    // that completes it no longer lists WinRust.exe, yet plugins.txt != version.txt still hands over
+    // to the new self. A failed stage 2 is likewise retried on the next run for the same reason.
+    let marker = |f: &str| fs::read_to_string(home().join(f)).unwrap_or_default();
+    let (version_txt, plugins_txt) = (marker("version.txt"), marker("plugins.txt"));
+    if marker_outdated(current(), &version_txt) {
+        sync_arp_version(&version_txt);
     }
     let _ = fs::remove_dir_all(&work);
     // Release UpdateLock before invoking the newly swapped WinRust.exe so legacy releases (like v0.8.7)
     // that fall back to `WinRust.exe autoupdate` can acquire the mutex cleanly.
     drop(lock);
-    let plugins_pending = fs::read_to_string(version_file()).ok().is_some_and(|v| {
-        let v = v.trim();
-        !v.is_empty() && fs::read_to_string(home().join("plugins.txt")).ok().is_none_or(|p| p.trim() != v)
-    });
-    let own = if swapped_self || (is_standalone_updater() && r.is_ok() && plugins_pending) {
+    let own = if stage2_via_self(&version_txt, &plugins_txt, current(), running_is_self_exe(), is_standalone_updater()) {
         run_self_apply()
     } else if approved.is_some() && r.is_err() {
         Ok(String::new())
@@ -170,7 +167,9 @@ pub(super) fn from_self(work: &Path) -> Result<String, String> {
     }
     let msg = if done.is_empty() { String::new() } else { tf!("{own}: обновлено {}", "{own}: updated {}", ja: "{own}: {} を更新しました", pt: "{own}: atualizado {}", zh: "{own}：已更新 {}", es: "{own}: actualizado {}", de: "{own}: {} aktualisiert", fr: "{own} : {} mis à jour", tr: "{own}: {} güncellendi", tw: "{own}：已更新 {}", uk: "{own}: оновлено {}", done.join(", ")) };
     if errs.is_empty() {
-        let _ = fs::write(home().join("plugins.txt"), &own); // failed files are retried on the next run
+        // failed files are retried on the next run; a marker that could not be recorded is an error too, so the
+        // retry (plugins.txt still behind version.txt) is visible instead of silently looping
+        swap::write_marker(&home().join("plugins.txt"), &own).map_err(|e| format!("{msg}; {e}"))?;
         sync_arp_version(&own);
         Ok(msg)
     } else { Err(format!("{msg}; {}", errs.join("; "))) }

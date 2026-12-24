@@ -163,12 +163,28 @@ fn detect() -> Result<Session, String> {
 
 /// Settles the target user once and, when it is not the elevated account, tells the children. An Err means: change nothing.
 pub(crate) fn init() -> Result<&'static Session, String> {
-    let s = SESSION.get_or_init(detect).as_ref().map_err(Clone::clone)?;
+    let detected = SESSION.get_or_init(detect);
+    // A1-07: a WINRUST_SID preset by whoever started the installer must never be trusted — it would aim per-user
+    // writes at an arbitrary account's hive. Always overwrite it from the detected session, or remove it when the
+    // desktop user is the elevated user (plain HKCU) or detection failed, before any consumer reads the variable.
+    let settled = i18n::reg::settled_sid_env(detected.as_ref().ok().map(|s| (s.sid.as_str(), s.other)));
+    unsafe {
+        match settled {
+            Some(sid) => env::set_var(i18n::reg::SID_ENV, sid),
+            None => env::remove_var(i18n::reg::SID_ENV),
+        }
+    }
+    let s = detected.as_ref().map_err(Clone::clone)?;
     if s.other {
         log(&format!("elevated as another account: per-user settings go to {}", s.sid));
-        unsafe { env::set_var(i18n::reg::SID_ENV, &s.sid) };
     }
     Ok(s)
+}
+
+/// The detected other user, if `init` settled one. Installer consumers read this, never the environment, so an
+/// inherited WINRUST_SID cannot steer them even if they run before `init`.
+fn other_sid() -> Option<String> {
+    SESSION.get().and_then(|r| r.as_ref().ok()).filter(|s| s.other).map(|s| s.sid.clone())
 }
 
 /// Uninstall must work even when the user cannot be told (a broken session is when it is needed most): then the elevated
@@ -179,9 +195,9 @@ pub(crate) fn init_soft() {
     }
 }
 
-/// The SID scheduled tasks are registered for: the desktop user's (WINRUST_SID), else this process's own.
+/// The SID scheduled tasks are registered for: the detected desktop user's, else this process's own.
 pub(crate) fn task_sid() -> String {
-    env::var(i18n::reg::SID_ENV).ok().filter(|s| i18n::reg::valid_sid(s)).or_else(|| process_sid(std::process::id())).unwrap_or_default()
+    other_sid().or_else(|| process_sid(std::process::id())).unwrap_or_default()
 }
 
 /// PowerShell: `$p` = this shell's CurrentUserCurrentHost profile of the target user (Documents may be redirected: the
@@ -198,7 +214,7 @@ pub(crate) fn user_task(name: &str, exe: &Path, args: &str, highest: bool, when:
 }
 
 pub(crate) fn profile_path() -> String {
-    match env::var(i18n::reg::SID_ENV).ok().filter(|s| i18n::reg::valid_sid(s)) {
+    match other_sid() {
         Some(sid) => format!(
             r"$h=(Get-ItemProperty 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}').ProfileImagePath; $d=(Get-ItemProperty 'Registry::HKEY_USERS\{sid}\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders').Personal; $d=[Environment]::ExpandEnvironmentVariables($d.Replace('%USERPROFILE%',$h)); $p=Join-Path $d ($(if($PSVersionTable.PSEdition -eq 'Core'){{'PowerShell'}}else{{'WindowsPowerShell'}}) + '\Microsoft.PowerShell_profile.ps1'); {PROFILE_GUARD}"
         ),

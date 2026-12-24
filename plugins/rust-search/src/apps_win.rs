@@ -1,6 +1,7 @@
 //! App store window: lists approved projects from the store index, reusing the mod store's chrome
 //! (title bar, close/min, accent, fonts, scroll, search). Minimal but functional: name, author,
-//! category, "Reviewed" badge, Open (author page) / Remove, and a "Report an issue" footer link.
+//! category, source repository, Install / Remove (both confirmed, `install.rs`), and a
+//! "Report an issue" footer link. No "Reviewed" badge: listing in the index is not a review (A4-17).
 use super::*;
 use winrust_common::store;
 use winrust_common::{t, tf};
@@ -17,6 +18,7 @@ const GAP: i32 = 14;
 
 const WM_APPS_DATA: u32 = WM_APP + 21;
 const WM_APPS_INSTALL_DONE: u32 = WM_APP + 22;
+const WM_APPS_MANIFEST: u32 = WM_APP + 23; // lParam = Box<(IndexEntry, Option<Manifest>)> for the confirmation
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
@@ -154,6 +156,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             InvalidateRect(h, null(), 0);
             0
         }
+        WM_APPS_MANIFEST => {
+            let (entry, manifest) = *Box::from_raw(lp as *mut (store::IndexEntry, Option<store::Manifest>));
+            install::manifest_got(h, entry, manifest);
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => { paint(h); 0 }
         WM_DESTROY => { for f in ss(|s| std::mem::take(&mut s.fonts)) { DeleteObject(f.1 as _); } ss(|s| s.hwnd = 0); 0 }
@@ -233,26 +240,7 @@ unsafe fn click(h: HWND, hit: Option<Hit>) {
             let idxs = shown();
             let Some(&i) = idxs.get(k) else { return };
             let Some(e) = ss(|s| s.list.as_ref().and_then(|l| l.as_ref()).and_then(|l| l.get(i).cloned())) else { return };
-            if ss(|s| s.busy) { return; }
-            if store::is_installed(&e.name) {
-                let _ = store::remove_project(&e.name);
-                InvalidateRect(h, null(), 0);
-            } else {
-                ss(|s| { s.busy = true; s.status.clear(); });
-                InvalidateRect(h, null(), 0);
-                let hw = h as isize;
-                let entry = e.clone();
-                std::thread::spawn(move || {
-                    let res = store::install_project(&entry);
-                    unsafe {
-                        let msg = match res {
-                            Ok(_) => String::new(),
-                            Err(err) => tf!("Не удалось установить: {err}", "Install failed: {err}", ja: "インストールに失敗しました: {err}", pt: "Falha na instalação: {err}", zh: "安装失败：{err}", cs: "Instalace selhala: {err}", es: "Error de instalación: {err}", de: "Installation fehlgeschlagen: {err}", fr: "Échec de l’installation : {err}", tr: "Yükleme başarısız: {err}", tw: "安裝失敗：{err}", ko: "설치 실패: {err}", uk: "Не вдалося встановити: {err}"),
-                        };
-                        PostMessageW(hw as HWND, WM_APPS_INSTALL_DONE, 0, Box::into_raw(Box::new(msg)) as isize);
-                    }
-                });
-            }
+            install::button(h, e);
         }
         Some(Hit::Report) => {
             let version = winrust_common::install::installed_version().unwrap_or_else(|| "unknown".to_string());
@@ -269,3 +257,5 @@ unsafe fn click(h: HWND, hit: Option<Hit>) {
 #[path = "apps_win/paint.rs"]
 mod paint;
 use paint::paint;
+#[path = "apps_win/install.rs"]
+mod install;

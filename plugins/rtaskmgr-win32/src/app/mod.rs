@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn priority_rule_selection_requires_one_noncritical_executable() {
         let proc = |pid, name: &str| Proc {
-            pid, ppid: 0, name: name.into(), exe: None, cpu: 0.0, avg: 0.0,
+            pid, start: 0, ppid: 0, name: name.into(), exe: None, cpu: 0.0, avg: 0.0,
             mem: 0, commit: 0, disk: 0.0, net: 0.0, gpu: 0.0,
             reasons: vec![], title: None, user: String::new(),
         };

@@ -42,6 +42,18 @@ pub(crate) fn linked(name: &str, on: bool) -> Option<(&'static str, bool)> {
     }
 }
 
+/// The earlier step of the same job that blocks this one, if it failed (A1-01): rust-explorer must not be
+/// installed over a topbar that just failed to install, and topbar must not be removed while the
+/// rust-explorer removal that had to go first failed — either leaves the session with no bar and no shell.
+/// `failed` holds (name, install?) of the steps that already failed in this job.
+pub(crate) fn blocked_by(name: &str, install: bool, failed: &[(&str, bool)]) -> Option<&'static str> {
+    match (name, install) {
+        (RUST_EXPLORER, true) if failed.contains(&("topbar", true)) => Some("topbar"),
+        ("topbar", false) if failed.contains(&(RUST_EXPLORER, false)) => Some(RUST_EXPLORER),
+        _ => None,
+    }
+}
+
 /// Which installed plugins `update all` refreshes: bulk components only, never extras (debloat/purge would re-apply).
 pub(crate) fn updatable_all(plugins: impl IntoIterator<Item = (usize, bool, bool, bool)>) -> Vec<usize> {
     plugins.into_iter().filter(|&(_, has_actions, bulk, installed)| has_actions && bulk && installed).map(|(i, ..)| i).collect()
@@ -63,6 +75,13 @@ pub(crate) fn update_action(name: &str, bulk: bool, yes: bool) -> UpdateAction {
         "debloat" => UpdateAction::RefreshDebloat,
         _ => UpdateAction::Install,
     }
+}
+
+/// Purge (irreversible app removal) and debloat (system-wide service/policy changes) need an extra
+/// explicit confirmation beyond the ordinary install confirmation, in the window and on the CLI
+/// (`--confirm-cleanup`). They are extras, so Recommended / `install all` never include them.
+pub(crate) fn cleanup_needs_confirm(name: &str) -> bool {
+    matches!(name, "purge" | "debloat")
 }
 
 /// The window's "Recommended" choice: the tools that replace nothing. (the ones to add, true when all of them are
@@ -139,6 +158,20 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_prerequisite_blocks_the_dependent_step() {
+        // install: explorer after a failed topbar install is blocked, anything else is not
+        assert_eq!(blocked_by(RUST_EXPLORER, true, &[("topbar", true)]), Some("topbar"));
+        assert_eq!(blocked_by(RUST_EXPLORER, true, &[("wiztree", true)]), None);
+        assert_eq!(blocked_by(RUST_EXPLORER, true, &[]), None);
+        // remove: topbar after a failed explorer removal is blocked
+        assert_eq!(blocked_by("topbar", false, &[(RUST_EXPLORER, false)]), Some(RUST_EXPLORER));
+        assert_eq!(blocked_by("topbar", false, &[(RUST_EXPLORER, true)]), None);
+        // the prerequisite itself and unrelated steps are never blocked by the pair
+        assert_eq!(blocked_by("topbar", true, &[(RUST_EXPLORER, true)]), None);
+        assert_eq!(blocked_by(RUST_EXPLORER, false, &[("topbar", false)]), None);
+    }
+
+    #[test]
     fn explicit_cleanup_updates_never_apply_cleanup() {
         use UpdateAction::*;
         for (name, action) in [("purge", RefreshPurge), ("debloat", RefreshDebloat)] {
@@ -148,6 +181,18 @@ mod tests {
         assert_eq!(update_action("topbar", true, false), Install);
         assert_eq!(update_action("extra", false, false), Confirm);
         assert_eq!(update_action("extra", false, true), Install);
+    }
+
+    #[test]
+    fn cleanup_needs_extra_confirmation_and_is_never_recommended() {
+        assert!(cleanup_needs_confirm("purge"));
+        assert!(cleanup_needs_confirm("debloat"));
+        assert!(!cleanup_needs_confirm("topbar"));
+        assert!(!cleanup_needs_confirm("wiztree"));
+        // Recommended adds only the tools that replace nothing, cleanup included in the input or not
+        let names = ["debloat", "purge", "wiztree", "photoview", "rust-settings"];
+        let (add, _) = safe_plan(names.into_iter().enumerate().map(|(i, n)| (i, n, false)));
+        assert_eq!(add, vec![2, 3, 4]);
     }
 
     #[test]

@@ -9,6 +9,8 @@ pub(crate) enum Act {
     InstallAll,
     Rollback,
     UpdatePicked,
+    /// First of two confirmations when purge/debloat are being installed: confirming opens the second.
+    CleanupConfirm,
 }
 pub(crate) struct Dialog {
     pub(super) title: String,
@@ -33,6 +35,18 @@ pub(crate) unsafe fn close_dialog(hwnd: HWND, run: bool) {
         return;
     }
     match d.act {
+        Act::CleanupConfirm => {
+            // extra explicit confirmation for purge/debloat, separate from the ordinary install dialog
+            let (_, add) = diff();
+            let cleanup: Vec<usize> = add.into_iter().filter(|&i| cleanup_needs_confirm(PLUGINS[i].name)).collect();
+            ask(hwnd, Dialog {
+                title: t!("Вы уверены? Это нельзя просто отменить", "Are you sure? This cannot simply be undone", tw: "確定嗎？這無法輕易復原").into(),
+                text: tf!("Будет применено: {}. Purge удаляет приложения навсегда, debloat отключает службы и меняет политики Windows. Продолжить?", "About to apply: {}. Purge removes apps for good, debloat disables services and changes Windows policies. Continue?", tw: "即將套用：{}。Purge 會永久移除應用程式，debloat 會停用服務並變更 Windows 原則。繼續嗎？", names(&cleanup)),
+                ok: t!("Да, применить", "Yes, apply it", tw: "是，套用").into(),
+                danger: true,
+                act: Act::InstallAll,
+            });
+        }
         Act::Rollback => start(hwnd, PLUGINS.len(), rollback),
         Act::InstallAll => {
             let h = hwnd as isize;
@@ -184,7 +198,8 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             } else {
                 (t!("Применить изменения?", "Apply the changes?", ja: "変更を適用しますか?", pt: "Aplicar as alterações?", zh: "应用更改？", es: "¿Aplicar los cambios?", de: "Änderungen anwenden?", fr: "Appliquer les modifications ?", tr: "Değişiklikler uygulansın mı?", tw: "要套用變更嗎？", uk: "Застосувати зміни?"), t!("Применить", "Apply", ja: "適用", pt: "Aplicar", zh: "应用", es: "Aplicar", de: "Anwenden", fr: "Appliquer", tr: "Uygula", tw: "套用", uk: "Застосувати"), false)
             };
-            ask(hwnd, Dialog { title: title.into(), text, ok: ok.into(), danger, act: Act::InstallAll });
+            let act = if add.iter().any(|&i| cleanup_needs_confirm(PLUGINS[i].name)) { Act::CleanupConfirm } else { Act::InstallAll };
+            ask(hwnd, Dialog { title: title.into(), text, ok: ok.into(), danger, act });
         }
         (3, ID_DEFAULT_APPS) => {
             // the installer runs elevated: explorer.exe opens Settings as the desktop user; one click there sets the default

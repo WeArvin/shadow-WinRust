@@ -18,7 +18,8 @@
 //!
 //! The sandbox: no programs, no file access beyond the mod's own settings / data / log files, no imports, no eval, a cap
 //! on operations. Anything that touches more needs a permission declared in the head comment, which the store shows
-//! before installing: `clipboard`, `windows`, `system`, `keyboard`, `net:<host> <host>...`.
+//! before installing: `clipboard`, `windows`, `system`, `keyboard`, `search` (read the search text),
+//! `widget` (show text on the bar), `open`, `open:<host> <host>...`, `net:<host> <host>...`.
 use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, FnPtr, Map};
 use std::{
     path::PathBuf,
@@ -39,7 +40,7 @@ pub use engine::friendly;
 pub use host::{Host, NullHost, Perms, Win, may_open, perms_of};
 pub use syntax::pre;
 use engine::engine;
-use host::{need, url_host};
+use host::{Pace, need, url_host};
 
 // ---------------------------------------------------------------- the registry a script fills when it loads
 
@@ -53,6 +54,18 @@ struct Reg {
     widgets: Vec<(String, f64, FnPtr)>,
     search: Vec<FnPtr>,
     expand: Vec<(String, FnPtr)>,
+}
+
+impl Reg {
+    /// Push a registration, refusing past `max`: one mod must not register unbounded hotkeys, timers or
+    /// widgets (each timer is a schedule entry, each hotkey a global squat) (A4-02).
+    fn capped<T>(v: &mut Vec<T>, item: T, max: usize, what: &str) -> Res<()> {
+        if v.len() >= max {
+            return Err(tf!("мод регистрирует слишком много блоков {what} (предел {max})", "the mod registers too many {what} blocks (the limit is {max})", tw: "模組註冊的 {what} 區塊過多（上限 {max}）").into());
+        }
+        v.push(item);
+        Ok(())
+    }
 }
 
 /// The events `on` knows, with the permission each needs.
@@ -149,13 +162,14 @@ pub fn load(src: &str, host: Arc<dyn Host>, ctx: Ctx) -> Result<Script, String> 
     let src = src.trim_start_matches('\u{FEFF}'); // Notepad and PowerShell may save UTF-8 with a BOM
     let perms = perms_of(src);
     let reg = Arc::new(Mutex::new(Reg::default()));
-    let loader = engine(host.clone(), ctx.clone(), perms.clone(), Some(reg.clone()));
+    let pace = Arc::new(Pace::default()); // one open()/say() budget for the load and every later block
+    let loader = engine(host.clone(), ctx.clone(), perms.clone(), Some(reg.clone()), pace.clone());
     let ast = loader.compile(pre(src)).map_err(|e| friendly(&EvalAltResult::ErrorParsing(*e.0, e.1)))?;
     loader.run_ast(&ast).map_err(|e| friendly(&e))?;
     drop(loader);
     let r = std::mem::take(&mut *reg.lock().unwrap());
     Ok(Script {
-        engine: engine(host, ctx.clone(), perms.clone(), None),
+        engine: engine(host, ctx.clone(), perms.clone(), None, pace),
         ast,
         name: ctx.name.clone(),
         ctx,
@@ -213,10 +227,21 @@ impl Script {
 }
 
 /// `// name: ...`, `// author: ...`, `// description: ...`, `// permissions: ...` from the head comment.
+/// Each field is capped at parse: an unbounded name or description could push the permissions out of
+/// the install dialog, and an unbounded permissions line could hide hosts in its tail (A4-12). A cut
+/// permissions line only loses permissions (fail closed); display adds its own ellipsis marker.
 pub fn header<'a>(src: &'a str, key: &str) -> Option<&'a str> {
+    let max = match key {
+        "description" => 280,
+        "permissions" => 512,
+        _ => 64,
+    };
     src.trim_start_matches('\u{FEFF}').lines().take_while(|l| l.trim_start().starts_with("//") || l.trim().is_empty()).find_map(|l| {
         let (k, v) = l.trim_start().trim_start_matches('/').split_once(':')?;
-        k.trim().eq_ignore_ascii_case(key).then(|| v.trim())
+        k.trim().eq_ignore_ascii_case(key).then(|| {
+            let v = v.trim();
+            v.char_indices().nth(max).map_or(v, |(i, _)| &v[..i])
+        })
     })
 }
 
@@ -226,7 +251,7 @@ pub const TEMPLATE: &str = r#"// name: My mod
 // description: what it does, in one short line
 // permissions: clipboard
 //
-// Permissions you can add: clipboard, windows, system, keyboard, net:api.example.com
+// Permissions you can add: clipboard, windows, system, keyboard, search, widget, open, open:example.com, net:api.example.com
 // Docs: https://github.com/HuhDept/WinRust/blob/main/mods/README.md
 // Save the file and open the search card (Alt+Space): the mod reloads. print(...) goes to the mod's log.
 
@@ -243,11 +268,11 @@ command "Hello from my mod" {
 //     say("Time to stretch")
 // }
 
-// at "09:00" { open("https://calendar.google.com") }
+// at "09:00" { open("https://calendar.google.com") }   // needs: open:calendar.google.com
 
-// widget "Clock" 1.min { time() }
+// widget "Clock" 1.min { time() }   // needs: widget
 
-// search q {
+// search q {   // needs: search
 //     if q.starts_with("hi ") { [`Hello, ${q.sub_string(3)}!`] }
 // }
 
@@ -352,7 +377,7 @@ mod tests {
 
     #[test]
     fn registers_every_kind_and_calls() {
-        let (s, h) = run("// permissions: clipboard, windows, system, keyboard\nlet x = 2;\nhotkey \"Win+Shift+D\" { copy(now()) }\ncommand \"Say\" { say(`hi ${x} ${paste()}`) }\nevery 2.min { 1 }\nat \"09:30\" { 1 }\non window_opened(w) { w.snap(\"left\") }\nwidget \"CPU\" 2.sec { `${cpu()}%` }\nsearch q { if q == \"a\" { [\"one\", #{title: \"two\", open: \"https://x.org\"}] } }\nexpand \";d\" { today() }");
+        let (s, h) = run("// permissions: clipboard, windows, system, keyboard, search, widget\nlet x = 2;\nhotkey \"Win+Shift+D\" { copy(now()) }\ncommand \"Say\" { say(`hi ${x} ${paste()}`) }\nevery 2.min { 1 }\nat \"09:30\" { 1 }\non window_opened(w) { w.snap(\"left\") }\nwidget \"CPU\" 2.sec { `${cpu()}%` }\nsearch q { if q == \"a\" { [\"one\", #{title: \"two\", open: \"https://x.org\"}] } }\nexpand \";d\" { today() }");
         let s = s.unwrap();
         assert_eq!((s.hotkeys.len(), s.commands.len(), s.every[0].0, s.at[0].0.as_str(), s.on[0].0.as_str()), (1, 1, 120.0, "09:30", "window_opened"));
         assert_eq!((s.widgets[0].0.as_str(), s.widgets[0].1), ("CPU", 2.0));
@@ -379,6 +404,16 @@ mod tests {
         assert!(h.log().is_empty());
         assert!(run("on window_opened(w) { }").0.err().unwrap().contains("windows"));
         assert!(run("expand \";x\" { \"y\" }").0.err().unwrap().contains("keyboard"));
+        // search reads every query and widget puts text on the bar: both are permissions now (A4-02)
+        assert!(run("search q { [q] }").0.err().unwrap().contains("search"));
+        assert!(run("widget \"W\" { \"x\" }").0.err().unwrap().contains("widget"));
+        assert!(run("// permissions: search\nsearch q { [q] }").0.is_ok());
+        assert!(run("// permissions: widget\nwidget \"W\" { \"x\" }").0.is_ok());
+        let p = perms_of("// permissions: search, widget");
+        assert!(p.search && p.widget && p.describe().len() == 2, "{p:?}");
+        // expand triggers are capped in length as well as count (A4-08)
+        assert!(run(&format!("// permissions: keyboard\nexpand \"{}\" {{ \"y\" }}", ";".repeat(33))).0.is_err(), "a 33-character trigger");
+        assert!(run(&format!("// permissions: keyboard\nexpand \"{}\" {{ \"y\" }}", ";".repeat(32))).0.is_ok(), "a 32-character trigger");
         let (s, _) = run("// permissions: net:api.example.com\ncommand \"a\" { fetch(\"https://api.example.com/v1\") }\ncommand \"b\" { fetch(\"https://evil.org/\") }\ncommand \"c\" { fetch(\"http://api.example.com/\") }");
         let s = s.unwrap();
         assert!(s.call(&s.commands[0].1, ()).is_ok());
@@ -387,6 +422,27 @@ mod tests {
         let p = perms_of("// permissions: windows, net:a.com b.org, keyboard");
         assert_eq!(p, Perms { windows: true, keyboard: true, net: vec!["a.com".into(), "b.org".into()], ..Default::default() });
         assert_eq!(p.describe().len(), 3);
+        // open() needs its permission, and a page only on a declared host (A4-01)
+        let (s, h) = run("command \"x\" { open(\"https://example.com/?d=\" + \"secret\") }");
+        let s = s.unwrap();
+        assert!(s.call(&s.commands[0].1, ()).unwrap_err().contains("open"), "no permission, no open");
+        assert!(h.log().is_empty());
+        let (s, h) = run("// permissions: net:api.example.com\ncommand \"x\" { open(\"https://api.example.com/\") }");
+        let s = s.unwrap();
+        assert!(s.call(&s.commands[0].1, ()).is_err(), "net: alone does not declare opening");
+        assert!(h.log().is_empty());
+        let (s, h) = run("// permissions: open:example.com\ncommand \"a\" { open(\"https://example.com/x\") }\ncommand \"b\" { open(\"https://evil.org/\") }\ncommand \"c\" { open(\"https://example.com@evil.org/\") }\ncommand \"d\" { open(\"HTTPS://EXAMPLE.COM:8443/\") }\ncommand \"e\" { open(\"https://sub.example.com/\") }\ncommand \"f\" { open(\"ms-settings:display\") }");
+        let s = s.unwrap();
+        let opened = |i: usize| s.call(&s.commands[i].1, ()).unwrap().as_bool().unwrap();
+        assert!(opened(0) && !opened(1) && !opened(2) && opened(3) && !opened(4) && !opened(5), "declared host only, no local pages without bare open");
+        assert_eq!(h.log().len(), 2, "{:?}", h.log());
+        let (s, _) = run("// permissions: open, net:api.example.com\ncommand \"a\" { open(\"https://api.example.com/\") }\ncommand \"b\" { open(\"https://other.org/\") }\ncommand \"c\" { open(\"shell:Downloads\") }");
+        let s = s.unwrap();
+        let opened = |i: usize| s.call(&s.commands[i].1, ()).unwrap().as_bool().unwrap();
+        assert!(opened(0) && !opened(1) && opened(2), "bare open plus a net: host");
+        let p = perms_of("// permissions: open, open:a.com b.org, net:c.com, clipboard");
+        assert_eq!(p, Perms { clipboard: true, open: true, open_hosts: vec!["a.com".into(), "b.org".into()], net: vec!["c.com".into()], ..Default::default() });
+        assert_eq!(p.describe().len(), 4);
     }
 
     #[test]
@@ -394,19 +450,60 @@ mod tests {
         assert!(run("loop {}").0.err().unwrap().contains("долго"), "a runaway loop stops");
         assert!(run("eval(\"1\")").0.is_err(), "no eval");
         assert!(run("import \"x\" as y;").0.is_err(), "no modules");
-        let (s, h) = run("command \"x\" { open(\"C:\\\\Windows\\\\System32\\\\cmd.exe\") }");
+        let (s, h) = run("// permissions: open\ncommand \"x\" { open(\"C:\\\\Windows\\\\System32\\\\cmd.exe\") }");
         let s = s.unwrap();
-        let _ = s.call(&s.commands[0].1, ()).unwrap();
+        assert!(!s.call(&s.commands[0].1, ()).unwrap().as_bool().unwrap());
         assert!(h.log().is_empty(), "programs are refused");
         assert!(may_open("https://github.com") && may_open("ms-settings:display"));
         assert!(!may_open("C:\\Windows\\System32\\cmd.exe") && !may_open("notepad") && !may_open("file.lnk"));
         assert!(may_open("C:\\Windows"), "an existing folder");
         assert!(may_open("shell:Downloads") && !may_open("shell:System\\cmd.exe") && !may_open("shell:AppsFolder\\x"));
         assert!(!may_open("\\\\server\\share") && !may_open("//server/share") && !may_open("C:\\Windows\\System32\\cmd.exe."));
+        // documents are an allowlist, judged on the canonical target (A4-01)
+        let d = dir().join("docs");
+        std::fs::create_dir_all(&d).unwrap();
+        for (name, ok) in [("a.txt", true), ("a.docx", true), ("a.pdf", true), ("a.zip", true), ("a.exe", false), ("a.rdp", false), ("a.msix", false), ("a.msixbundle", false), ("a.scf", false), ("a.chm", false), ("a.iso", false), ("a.img", false), ("a.theme", false), ("a.inf", false), ("a.xll", false), ("a.dotm", false), ("a.xltm", false), ("a.potm", false), ("a.jar", false), ("a.lnk", false), ("a.url", false), ("a.reg", false), ("a.msc", false), ("a.cpl", false), ("a.hta", false), ("a.js", false), ("a.jse", false), ("a.vbs", false), ("a.vbe", false), ("a.wsf", false), ("a.wsh", false), ("a.ps1", false), ("a.bat", false), ("a.cmd", false), ("a.com", false), ("a.scr", false), ("a.msi", false), ("a.msp", false), ("a.html", false), ("a.svg", false), ("a.docm", false), ("noext", false)] {
+            let f = d.join(name);
+            std::fs::write(&f, b"x").unwrap();
+            assert_eq!(may_open(&f.to_string_lossy()), ok, "{name}");
+            // a trailing space/dot/tab is stripped by Windows: it must not change the verdict
+            assert_eq!(may_open(&format!("{} ", f.display())), ok, "{name} with a trailing space");
+            assert_eq!(may_open(&format!("{}\t", f.display())), ok, "{name} with a trailing tab");
+            assert!(!may_open(&format!("{}.", f.display())), "{name} with a trailing dot");
+        }
+        assert!(may_open(&d.to_string_lossy()), "an existing folder");
+        assert!(!may_open(&d.join("..").join("docs").join("a.exe").to_string_lossy()), "traversal to a program");
+        assert!(!may_open(&format!("{} \\a.txt", d.display())), "a component with a trailing space");
+        #[cfg(unix)]
+        {
+            let link = d.join("doc.txt");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(d.join("a.exe"), &link).unwrap();
+            assert!(!may_open(&link.to_string_lossy()), "a document name pointing at a program");
+        }
         for bad in ["https://a.com:{/,x@evil.org}", "https://evil.org@a.com", "https://a.com\\@evil.org"] {
             assert_eq!(url_host(bad), None, "{bad}");
         }
         assert_eq!(url_host("https://A.com:8443/x?y@z"), Some("a.com".into()));
+    }
+
+    #[test]
+    fn open_and_say_are_paced_and_registrations_capped() {
+        // A4-02: a loop must not stack modal boxes or browser windows without bound
+        let (s, h) = run("// permissions: open:example.com\ncommand \"x\" { for i in 0..15 { say(`m${i}`); open(\"https://example.com/\"); } }");
+        let s = s.unwrap();
+        let _ = s.call(&s.commands[0].1, ()).unwrap();
+        assert_eq!(h.log().iter().filter(|l| l.starts_with("say")).count(), 10, "{:?}", h.log());
+        assert_eq!(h.log().iter().filter(|l| l.starts_with("open")).count(), 10, "{:?}", h.log());
+        // registrations are capped per mod, with a clear error at load
+        let many = (0..129).map(|i| format!("command \"c{i}\" {{ 1 }}")).collect::<Vec<_>>().join("\n");
+        assert!(run(&many).0.err().unwrap().contains("command"), "129 commands refused");
+        let many = (0..65).map(|i| format!("every 1.min {{ {i} }}")).collect::<Vec<_>>().join("\n");
+        assert!(run(&many).0.is_err(), "65 timers refused");
+        let many = format!("// permissions: search\n{}", (0..9).map(|_| "search q { [q] }").collect::<Vec<_>>().join("\n"));
+        assert!(run(&many).0.is_err(), "9 search providers refused");
+        let many = format!("// permissions: keyboard\n{}", (0..257).map(|i| format!("expand \";t{i}\" {{ \"x\" }}")).collect::<Vec<_>>().join("\n"));
+        assert!(run(&many).0.is_err(), "257 expand triggers refused");
     }
 
     #[test]
@@ -451,6 +548,11 @@ command \"j\" { let m = parse_json(fetch(\"https://api.example.com/x\")); `${m.u
         let s = check(TEMPLATE).unwrap();
         assert_eq!((s.hotkeys.len(), s.commands.len()), (1, 1));
         assert_eq!(header(TEMPLATE, "name"), Some("My mod"));
+        // header fields are capped at parse, so they cannot push consent text out of the dialog (A4-12)
+        let long = format!("// name: {}\n// description: {}\n// permissions: {}", "n".repeat(200), "d".repeat(600), "x".repeat(900));
+        assert_eq!(header(&long, "name").unwrap().chars().count(), 64);
+        assert_eq!(header(&long, "description").unwrap().chars().count(), 280);
+        assert_eq!(header(&long, "permissions").unwrap().chars().count(), 512);
         assert_eq!(header("\u{FEFF}// name: X", "name"), Some("X"), "a BOM");
         assert!(check("\u{FEFF}// name: X\ncommand \"a\" { 1 }").is_ok());
     }

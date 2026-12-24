@@ -37,9 +37,8 @@ pub(super) unsafe fn paint(h: HWND) {
         draw_text(dc, &e.name, tx, ty, txt, 13, 700, sc);
         draw_text(dc, &tf!("от {}", "by {}", ja: "作者 {}", pt: "por {}", zh: "作者 {}", cs: "od {}", es: "por {}", de: "von {}", fr: "par {}", tr: "geliştiren: {}", tw: "作者 {}", ko: "제작: {}", uk: "автор: {}", e.author), tx, ty + p(20), dim, 11, 400, sc);
         draw_text(dc, &e.category, tx, ty + p(38), dim, 11, 400, sc);
-        // Reviewed badge
-        let badge = t!("Проверено", "Reviewed", ja: "レビュー済み", pt: "Revisado", zh: "已审核", cs: "Zkontrolováno", es: "Revisado", de: "Geprüft", fr: "Vérifié", tr: "İncelendi", tw: "已審核", ko: "검토됨", uk: "Перевірено");
-        draw_text(dc, badge, tx, ty + p(56), acc, 10, 700, sc);
+        // the source repository, not a "Reviewed" badge: the index listing is not a review (A4-17)
+        draw_text(dc, &winrust_common::mods::clean_display(&e.repo, 48), tx, ty + p(56), dim, 10, 400, sc);
         // button
         let br = button_rect(r);
         let installed = store::is_installed(&e.name);

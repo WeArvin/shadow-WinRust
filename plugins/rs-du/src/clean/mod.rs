@@ -14,9 +14,19 @@ enum Risk { Safe, Rebuild, Ask }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum How { Wipe, Remove, Quarantine }
 
-struct Item { risk: Risk, how: How, label: String, note: &'static str, paths: Vec<PathBuf>, bytes: u64 }
+struct Item { risk: Risk, how: How, label: String, note: &'static str, paths: Vec<PathBuf>, bytes: u64,
+    min_age: u64, // days an entry must be untouched before a wipe/quarantine takes it (temp-type items)
+    idle: u64 }   // days a Remove target must still be idle when re-checked just before deleting
 
-pub(super) fn size_of(p: &Path) -> u64 { if p.is_dir() { dir_size(p) } else { p.metadata().map_or(0, |m| m.len()) } }
+pub(super) fn size_of(p: &Path) -> u64 {
+    // never size through a junction at the root: its target is not ours to count or delete
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => 0,
+        Ok(m) if m.is_dir() => dir_size(p),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    }
+}
 
 pub(super) fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 
@@ -28,51 +38,73 @@ fn quiet_for(m: &fs::Metadata, days: u64) -> bool {
 
 /// A dir is idle when it and its direct children (release/, debug/, .package-lock.json...) are quiet for `days`.
 fn idle(p: &Path, days: u64) -> bool {
-    p.metadata().is_ok_and(|m| quiet_for(&m, days)) && fs::read_dir(p).into_iter().flatten().flatten().all(|e| e.metadata().is_ok_and(|m| quiet_for(&m, days)))
+    // unreadable counts as busy, never idle: an error must not make a folder deletable (A3-06)
+    if !p.metadata().is_ok_and(|m| quiet_for(&m, days)) { return false; }
+    match fs::read_dir(p) {
+        Ok(mut rd) => rd.all(|e| e.is_ok_and(|e| e.metadata().is_ok_and(|m| quiet_for(&m, days)))),
+        Err(_) => false,
+    }
+}
+
+/// True for paths inside another user's profile (`<drive>:\Users\<someone else>\...`): the cleaner
+/// runs elevated, so other people's files are never its business (A3-05). Pure, for tests.
+fn other_user(low: &str, own: &str) -> bool {
+    let Some(rest) = low.get(3..).and_then(|s| s.strip_prefix("users\\")) else { return false };
+    let who = rest.split('\\').next().unwrap_or_default();
+    !who.is_empty() && who != own
+}
+
+fn own_profile() -> String {
+    guard::known(guard::Known::Profile).and_then(|h| h.file_name().map(|n| n.to_string_lossy().to_lowercase())).unwrap_or_default()
 }
 
 pub(super) fn subdirs(base: &Path, pred: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    if !guard::no_reparse(base) {
+        return vec![]; // a junction where a profile folder should be: do not enumerate its target
+    }
     fs::read_dir(base).into_iter().flatten().flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && pred(&e.file_name().to_string_lossy())).map(|e| e.path()).collect()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) && pred(&e.file_name().to_string_lossy())).map(|e| e.path()).collect()
 }
 
 /// The known places. Paths that do not exist are dropped later, so rules for software you do not have cost nothing.
 fn rules() -> Vec<Item> {
-    let var = |k: &str| env::var_os(k).map(PathBuf::from);
-    let (local, roam, home, win, pdata) = (var("LOCALAPPDATA"), var("APPDATA"), var("USERPROFILE"), var("SystemRoot"), var("ProgramData"));
+    // Known folders from Windows, not the elevated process's environment (A3-01): a same-user
+    // process that set TEMP/LOCALAPPDATA to Documents must not turn Enter into an elevated wipe.
+    let (local, roam, home, win, pdata) = (guard::known(guard::Known::Local), guard::known(guard::Known::Roam),
+        guard::known(guard::Known::Profile), guard::known(guard::Known::Windows), guard::known(guard::Known::ProgramData));
     let at = |b: &Option<PathBuf>, rel: &[&str]| -> Vec<PathBuf> { b.iter().flat_map(|b| rel.iter().map(move |r| b.join(r))).collect() };
     let mut v: Vec<Item> = vec![];
-    let mut add = |risk, label: &str, note, paths: Vec<PathBuf>| v.push(Item { risk, how: How::Wipe, label: label.into(), note, paths, bytes: 0 });
+    macro_rules! add { ($risk:expr, $label:expr, $note:expr, $paths:expr) => {{ v.push(Item { risk: $risk, how: How::Wipe, label: $label.into(), note: $note, paths: $paths, bytes: 0, min_age: 0, idle: 0 }); }} }
 
-    add(Risk::Safe, t!("Временные файлы", "Temporary files", ja: "一時ファイル", pt: "Arquivos temporários", zh: "临时文件", es: "Archivos temporales", de: "Temporäre Dateien", fr: "Fichiers temporaires", tr: "Geçici dosyalar", tw: "暫存檔", uk: "Тимчасові файли"), t!("Мусор от программ и установщиков. Программы создадут нужное заново.", "Junk left by programs and installers. Programs will recreate what they need.", ja: "プログラムやインストーラーが残した不要ファイルです。必要なものはプログラムが再作成します。", pt: "Lixo deixado por programas e instaladores. Os programas recriam o que precisarem.", zh: "程序和安装程序留下的垃圾文件。程序会重新创建所需内容。", es: "Restos que dejan los programas y los instaladores. Los programas vuelven a crear lo que necesitan.", de: "Überreste von Programmen und Installationsprogrammen. Programme erstellen bei Bedarf neu, was sie brauchen.", fr: "Fichiers inutiles laissés par les programmes et les installeurs. Les programmes recréeront ce dont ils ont besoin.", tr: "Programların ve kurucuların bıraktığı kalıntılar. Gerekeni yeniden oluştururlar.", tw: "程式與安裝程式留下的垃圾檔案。程式需要時會自行重新建立。", uk: "Залишки від програм та інсталяторів. Програми створять потрібне знову."),
-        [var("TEMP").into_iter().collect::<Vec<_>>(), at(&win, &["Temp"])].concat());
-    add(Risk::Safe, t!("Отчёты об ошибках и дампы падений", "Error reports and crash dumps", ja: "エラーレポートとクラッシュダンプ", pt: "Relatórios de erros e despejos de falhas", zh: "错误报告和崩溃转储", es: "Informes de errores y volcados de bloqueo", de: "Fehlerberichte und Absturzabbilder", fr: "Rapports d’erreurs et vidages sur incident", tr: "Hata raporları ve çökme dökümleri", tw: "錯誤報告與損毀傾印", uk: "Звіти про помилки та дампи збоїв"), t!("Данные о сбоях программ для разработчиков. Вам они не нужны.", "Program crash data for developers. You do not need it.", ja: "開発者向けのプログラムのクラッシュデータです。通常は不要です。", pt: "Dados de falhas de programas para desenvolvedores. Você não precisa deles.", zh: "供开发者使用的程序崩溃数据。你不需要它。", es: "Datos de bloqueos de programas para sus desarrolladores. No los necesitas.", de: "Absturzdaten von Programmen für Entwickler. Sie brauchen sie nicht.", fr: "Données de plantage des programmes destinées aux développeurs. Vous n’en avez pas besoin.", tr: "Geliştiriciler için program çökme verileri. Bunlara ihtiyacın yok.", tw: "供開發人員使用的程式當機資料。您不需要這些檔案。", uk: "Дані про збої програм для розробників. Вам вони не потрібні."),
+    add!(Risk::Safe, t!("Временные файлы", "Temporary files", ja: "一時ファイル", pt: "Arquivos temporários", zh: "临时文件", es: "Archivos temporales", de: "Temporäre Dateien", fr: "Fichiers temporaires", tr: "Geçici dosyalar", tw: "暫存檔", uk: "Тимчасові файли"), t!("Мусор от программ и установщиков. Программы создадут нужное заново.", "Junk left by programs and installers. Programs will recreate what they need.", ja: "プログラムやインストーラーが残した不要ファイルです。必要なものはプログラムが再作成します。", pt: "Lixo deixado por programas e instaladores. Os programas recriam o que precisarem.", zh: "程序和安装程序留下的垃圾文件。程序会重新创建所需内容。", es: "Restos que dejan los programas y los instaladores. Los programas vuelven a crear lo que necesitan.", de: "Überreste von Programmen und Installationsprogrammen. Programme erstellen bei Bedarf neu, was sie brauchen.", fr: "Fichiers inutiles laissés par les programmes et les installeurs. Les programmes recréeront ce dont ils ont besoin.", tr: "Programların ve kurucuların bıraktığı kalıntılar. Gerekeni yeniden oluştururlar.", tw: "程式與安裝程式留下的垃圾檔案。程式需要時會自行重新建立。", uk: "Залишки від програм та інсталяторів. Програми створять потрібне знову."),
+        [env::var_os("TEMP").map(PathBuf::from).filter(|p| guard::temp_ok(p)).into_iter().collect::<Vec<_>>(), at(&win, &["Temp"])].concat()); v.last_mut().unwrap().min_age = 1; // a day old at least: installers and opened attachments live here (A3-04)
+    add!(Risk::Safe, t!("Отчёты об ошибках и дампы падений", "Error reports and crash dumps", ja: "エラーレポートとクラッシュダンプ", pt: "Relatórios de erros e despejos de falhas", zh: "错误报告和崩溃转储", es: "Informes de errores y volcados de bloqueo", de: "Fehlerberichte und Absturzabbilder", fr: "Rapports d’erreurs et vidages sur incident", tr: "Hata raporları ve çökme dökümleri", tw: "錯誤報告與損毀傾印", uk: "Звіти про помилки та дампи збоїв"), t!("Данные о сбоях программ для разработчиков. Вам они не нужны.", "Program crash data for developers. You do not need it.", ja: "開発者向けのプログラムのクラッシュデータです。通常は不要です。", pt: "Dados de falhas de programas para desenvolvedores. Você não precisa deles.", zh: "供开发者使用的程序崩溃数据。你不需要它。", es: "Datos de bloqueos de programas para sus desarrolladores. No los necesitas.", de: "Absturzdaten von Programmen für Entwickler. Sie brauchen sie nicht.", fr: "Données de plantage des programmes destinées aux développeurs. Vous n’en avez pas besoin.", tr: "Geliştiriciler için program çökme verileri. Bunlara ihtiyacın yok.", tw: "供開發人員使用的程式當機資料。您不需要這些檔案。", uk: "Дані про збої програм для розробників. Вам вони не потрібні."),
         [at(&pdata, &["Microsoft/Windows/WER/ReportArchive", "Microsoft/Windows/WER/ReportQueue"]), at(&local, &["CrashDumps"]), at(&win, &["Minidump"])].concat());
-    add(Risk::Safe, t!("Кеш обновлений Windows", "Windows Update cache", ja: "Windows Update のキャッシュ", pt: "Cache do Windows Update", zh: "Windows 更新缓存", es: "Caché de Windows Update", de: "Windows-Update-Cache", fr: "Cache de Windows Update", tr: "Windows Update önbelleği", tw: "Windows Update 快取", uk: "Кеш оновлень Windows"), t!("Уже установленные обновления. Что понадобится, Windows скачает заново.", "Updates that are already installed. Windows re-downloads what it needs.", ja: "インストール済みの更新プログラムです。必要なものは Windows が再ダウンロードします。", pt: "Atualizações já instaladas. O Windows baixa de novo o que precisar.", zh: "已安装的更新。Windows 会重新下载所需内容。", es: "Actualizaciones que ya están instaladas. Windows vuelve a descargar lo que necesite.", de: "Bereits installierte Updates. Was benötigt wird, lädt Windows erneut herunter.", fr: "Mises à jour déjà installées. Windows retéléchargera ce dont il a besoin.", tr: "Zaten yüklenmiş güncellemeler. Gerekeni Windows yeniden indirir.", tw: "已安裝的更新。Windows 需要時會重新下載。", uk: "Уже встановлені оновлення. Усе потрібне Windows завантажить повторно."),
+    add!(Risk::Safe, t!("Кеш обновлений Windows", "Windows Update cache", ja: "Windows Update のキャッシュ", pt: "Cache do Windows Update", zh: "Windows 更新缓存", es: "Caché de Windows Update", de: "Windows-Update-Cache", fr: "Cache de Windows Update", tr: "Windows Update önbelleği", tw: "Windows Update 快取", uk: "Кеш оновлень Windows"), t!("Уже установленные обновления. Что понадобится, Windows скачает заново.", "Updates that are already installed. Windows re-downloads what it needs.", ja: "インストール済みの更新プログラムです。必要なものは Windows が再ダウンロードします。", pt: "Atualizações já instaladas. O Windows baixa de novo o que precisar.", zh: "已安装的更新。Windows 会重新下载所需内容。", es: "Actualizaciones que ya están instaladas. Windows vuelve a descargar lo que necesite.", de: "Bereits installierte Updates. Was benötigt wird, lädt Windows erneut herunter.", fr: "Mises à jour déjà installées. Windows retéléchargera ce dont il a besoin.", tr: "Zaten yüklenmiş güncellemeler. Gerekeni Windows yeniden indirir.", tw: "已安裝的更新。Windows 需要時會重新下載。", uk: "Уже встановлені оновлення. Усе потрібне Windows завантажить повторно."),
         at(&win, &["SoftwareDistribution/Download", "ServiceProfiles/NetworkService/AppData/Local/Microsoft/Windows/DeliveryOptimization/Cache"]));
-    add(Risk::Safe, t!("Кеш интернета Windows", "Windows internet cache", ja: "Windows のインターネット キャッシュ", pt: "Cache de internet do Windows", zh: "Windows 互联网缓存", es: "Caché de internet de Windows", de: "Windows-Internet-Cache", fr: "Cache Internet de Windows", tr: "Windows internet önbelleği", tw: "Windows 網際網路快取", uk: "Кеш інтернету Windows"), t!("Временные копии страниц и картинок для системных программ.", "Temporary copies of pages and images for system programs.", ja: "システム プログラム用のページと画像の一時コピーです。", pt: "Cópias temporárias de páginas e imagens para programas do sistema.", zh: "系统程序使用的页面和图片临时副本。", es: "Copias temporales de páginas e imágenes para programas del sistema.", de: "Temporäre Kopien von Seiten und Bildern für Systemprogramme.", fr: "Copies temporaires de pages et d’images utilisées par les programmes système.", tr: "Sistem programları için sayfa ve resimlerin geçici kopyaları.", tw: "系統程式使用的網頁與圖片暫存複本。", uk: "Тимчасові копії сторінок і зображень для системних програм."), at(&local, &["Microsoft/Windows/INetCache"]));
+    add!(Risk::Safe, t!("Кеш интернета Windows", "Windows internet cache", ja: "Windows のインターネット キャッシュ", pt: "Cache de internet do Windows", zh: "Windows 互联网缓存", es: "Caché de internet de Windows", de: "Windows-Internet-Cache", fr: "Cache Internet de Windows", tr: "Windows internet önbelleği", tw: "Windows 網際網路快取", uk: "Кеш інтернету Windows"), t!("Временные копии страниц и картинок для системных программ.", "Temporary copies of pages and images for system programs.", ja: "システム プログラム用のページと画像の一時コピーです。", pt: "Cópias temporárias de páginas e imagens para programas do sistema.", zh: "系统程序使用的页面和图片临时副本。", es: "Copias temporales de páginas e imágenes para programas del sistema.", de: "Temporäre Kopien von Seiten und Bildern für Systemprogramme.", fr: "Copies temporaires de pages et d’images utilisées par les programmes système.", tr: "Sistem programları için sayfa ve resimlerin geçici kopyaları.", tw: "系統程式使用的網頁與圖片暫存複本。", uk: "Тимчасові копії сторінок і зображень для системних програм."), at(&local, &["Microsoft/Windows/INetCache"])); v.last_mut().unwrap().min_age = 1;
 
     let web = t!("Копии страниц и картинок. Сайты первый раз откроются чуть медленнее. Пароли, закладки и история не затрагиваются.", "Copies of pages and images. Sites open a little slower the first time. Passwords, bookmarks and history are not touched.", ja: "ページと画像のコピーです。初回はサイトの表示が少し遅くなります。パスワード、ブックマーク、履歴は削除されません。", pt: "Cópias de páginas e imagens. Os sites abrem um pouco mais devagar na primeira vez. Senhas, favoritos e histórico não são afetados.", zh: "页面和图片的副本。网站首次打开会稍慢。密码、书签和历史记录不受影响。", es: "Copias de páginas e imágenes. Los sitios abren un poco más lento la primera vez. No se tocan las contraseñas, los marcadores ni el historial.", de: "Kopien von Seiten und Bildern. Websites öffnen sich beim ersten Mal etwas langsamer. Kennwörter, Lesezeichen und Verlauf bleiben unberührt.", fr: "Copies de pages et d’images. Les sites s’ouvrent un peu plus lentement la première fois. Les mots de passe, favoris et historique ne sont pas modifiés.", tr: "Sayfa ve resim kopyaları. Siteler ilk açılışta biraz yavaş olabilir. Parolalar, yer imleri ve geçmiş korunur.", tw: "網頁與圖片的複本。網站首次開啟會稍微變慢。密碼、書籤與瀏覽歷程記錄不受影響。", uk: "Копії сторінок і зображень. Сайти вперше відкриються трохи повільніше. Паролі, закладки та історія не зачіпаються.");
     for (name, rel) in [("Google Chrome", "Google/Chrome/User Data"), ("Microsoft Edge", "Microsoft/Edge/User Data"), (t!("Яндекс Браузер", "Yandex Browser", ja: "Yandex ブラウザー", pt: "Yandex Browser", zh: "Yandex 浏览器", fr: "Navigateur Yandex", tw: "Yandex 瀏覽器", uk: "Яндекс Браузер"), "Yandex/YandexBrowser/User Data"), ("Brave", "BraveSoftware/Brave-Browser/User Data")] {
         let base = local.as_ref().map(|l| l.join(rel)).unwrap_or_default();
         let ps = subdirs(&base, |n| n == "Default" || n.starts_with("Profile ")).into_iter()
             .flat_map(|p| ["Cache/Cache_Data", "Code Cache", "GPUCache", "Service Worker/CacheStorage"].map(|c| p.join(c))).collect();
-        add(Risk::Rebuild, name, web, if base.as_os_str().is_empty() { vec![] } else { ps });
+        add!(Risk::Rebuild, name, web, if base.as_os_str().is_empty() { vec![] } else { ps });
     }
     let ff = local.as_ref().map(|l| l.join("Mozilla/Firefox/Profiles")).unwrap_or_default();
-    add(Risk::Rebuild, "Firefox", web, if ff.as_os_str().is_empty() { vec![] } else { subdirs(&ff, |_| true).into_iter().map(|p| p.join("cache2")).collect() });
-    add(Risk::Rebuild, t!("Telegram: кеш медиа", "Telegram: media cache", ja: "Telegram: メディア キャッシュ", pt: "Telegram: cache de mídia", zh: "Telegram：媒体缓存", es: "Telegram: caché multimedia", de: "Telegram: Medien-Cache", fr: "Telegram : cache des médias", tr: "Telegram: medya önbelleği", tw: "Telegram：媒體快取", uk: "Telegram: кеш медіа"), t!("Картинки и видео из чатов. Скачаются снова, когда откроете чат.", "Pictures and videos from chats. They download again when you open a chat.", ja: "チャットの画像と動画です。チャットを開くと再ダウンロードされます。", pt: "Fotos e vídeos dos chats. Eles são baixados de novo ao abrir um chat.", zh: "聊天中的图片和视频。打开聊天时会重新下载。", es: "Fotos y videos de los chats. Se vuelven a descargar al abrir un chat.", de: "Bilder und Videos aus Chats. Sie werden erneut heruntergeladen, wenn Sie einen Chat öffnen.", fr: "Images et vidéos des discussions. Elles seront retéléchargées à l’ouverture d’une discussion.", tr: "Sohbetlerdeki resim ve videolar. Sohbeti açınca yeniden indirilir.", tw: "聊天中的圖片與影片。開啟聊天室時會重新下載。", uk: "Зображення та відео з чатів. Завантажаться знову, коли відкриєте чат."), at(&roam, &["Telegram Desktop/tdata/user_data/media_cache", "Telegram Desktop/tdata/user_data/cache"]));
-    add(Risk::Rebuild, "Discord", t!("Кеш картинок и интерфейса. Создастся заново.", "Image and UI cache. It will be recreated.", ja: "画像と UI のキャッシュです。再作成されます。", pt: "Cache de imagens e da interface. Será recriado.", zh: "图片和界面缓存。会自动重建。", es: "Caché de imágenes y de la interfaz. Se volverá a crear.", de: "Bild- und Oberflächen-Cache. Er wird neu erstellt.", fr: "Cache des images et de l’interface. Il sera recréé.", tr: "Resim ve arayüz önbelleği. Yeniden oluşturulur.", tw: "圖片與介面快取。系統會自動重建。", uk: "Кеш зображень та інтерфейсу. Створиться заново."), at(&roam, &["discord/Cache", "discord/Code Cache", "discord/GPUCache"]));
-    add(Risk::Rebuild, "Microsoft Teams", t!("Кеш интерфейса и вложений. Создастся заново.", "UI and attachment cache. It will be recreated.", ja: "UI と添付ファイルのキャッシュです。再作成されます。", pt: "Cache da interface e de anexos. Será recriado.", zh: "界面和附件缓存。会自动重建。", es: "Caché de la interfaz y de los adjuntos. Se volverá a crear.", de: "Oberflächen- und Anhangs-Cache. Er wird neu erstellt.", fr: "Cache de l’interface et des pièces jointes. Il sera recréé.", tr: "Arayüz ve ek önbelleği. Yeniden oluşturulur.", tw: "介面與附件快取。系統會自動重建。", uk: "Кеш інтерфейсу та вкладень. Створиться заново."), at(&roam, &["Microsoft/Teams/Cache", "Microsoft/Teams/blob_storage", "Microsoft/Teams/GPUCache", "Microsoft/Teams/tmp"]));
-    add(Risk::Rebuild, "Visual Studio Code", t!("Кеш редактора. Создастся заново.", "Editor cache. It will be recreated.", ja: "エディターのキャッシュです。再作成されます。", pt: "Cache do editor. Será recriado.", zh: "编辑器缓存。会自动重建。", es: "Caché del editor. Se volverá a crear.", de: "Editor-Cache. Er wird neu erstellt.", fr: "Cache de l’éditeur. Il sera recréé.", tr: "Editör önbelleği. Yeniden oluşturulur.", tw: "編輯器快取。系統會自動重建。", uk: "Кеш редактора. Створиться заново."), at(&roam, &["Code/Cache", "Code/CachedData", "Code/GPUCache", "Code/Code Cache"]));
-    add(Risk::Rebuild, t!("Кеш шейдеров видеокарты (NVIDIA, AMD, DirectX)", "GPU shader cache (NVIDIA, AMD, DirectX)", ja: "GPU シェーダー キャッシュ (NVIDIA、AMD、DirectX)", pt: "Cache de shaders da GPU (NVIDIA, AMD, DirectX)", zh: "GPU 着色器缓存（NVIDIA、AMD、DirectX）", es: "Caché de sombreadores de la GPU (NVIDIA, AMD, DirectX)", de: "GPU-Shader-Cache (NVIDIA, AMD, DirectX)", fr: "Cache des nuanceurs GPU (NVIDIA, AMD, DirectX)", tr: "GPU shader önbelleği (NVIDIA, AMD, DirectX)", tw: "GPU 著色器快取（NVIDIA、AMD、DirectX）", uk: "Кеш шейдерів відеокарти (NVIDIA, AMD, DirectX)"), t!("Игры пересоберут его сами, первый запуск игры может чуть подтормаживать.", "Games rebuild it themselves, the first launch of a game may stutter a little.", ja: "ゲームが自動的に再構築します。ゲームの初回起動時に少しカクつくことがあります。", pt: "Os jogos o recriam sozinhos; a primeira abertura de um jogo pode engasgar um pouco.", zh: "游戏会自行重建，首次启动游戏时可能略有卡顿。", es: "Los juegos la reconstruyen solos; el primer inicio de un juego puede dar algunos tirones.", de: "Spiele bauen ihn selbst neu auf, der erste Start eines Spiels kann etwas ruckeln.", fr: "Les jeux le reconstruisent eux-mêmes ; leur premier démarrage peut être légèrement saccadé.", tr: "Oyunlar bunu yeniden oluşturur; ilk açılışta kısa takılmalar olabilir.", tw: "遊戲會自行重建，首次啟動遊戲時可能會稍微頓一下。", uk: "Ігри перезберуть його самі, перший запуск гри може трохи пригальмовувати."),
+    add!(Risk::Rebuild, "Firefox", web, if ff.as_os_str().is_empty() { vec![] } else { subdirs(&ff, |_| true).into_iter().map(|p| p.join("cache2")).collect() });
+    add!(Risk::Rebuild, t!("Telegram: кеш медиа", "Telegram: media cache", ja: "Telegram: メディア キャッシュ", pt: "Telegram: cache de mídia", zh: "Telegram：媒体缓存", es: "Telegram: caché multimedia", de: "Telegram: Medien-Cache", fr: "Telegram : cache des médias", tr: "Telegram: medya önbelleği", tw: "Telegram：媒體快取", uk: "Telegram: кеш медіа"), t!("Картинки и видео из чатов. Скачаются снова, когда откроете чат.", "Pictures and videos from chats. They download again when you open a chat.", ja: "チャットの画像と動画です。チャットを開くと再ダウンロードされます。", pt: "Fotos e vídeos dos chats. Eles são baixados de novo ao abrir um chat.", zh: "聊天中的图片和视频。打开聊天时会重新下载。", es: "Fotos y videos de los chats. Se vuelven a descargar al abrir un chat.", de: "Bilder und Videos aus Chats. Sie werden erneut heruntergeladen, wenn Sie einen Chat öffnen.", fr: "Images et vidéos des discussions. Elles seront retéléchargées à l’ouverture d’une discussion.", tr: "Sohbetlerdeki resim ve videolar. Sohbeti açınca yeniden indirilir.", tw: "聊天中的圖片與影片。開啟聊天室時會重新下載。", uk: "Зображення та відео з чатів. Завантажаться знову, коли відкриєте чат."), at(&roam, &["Telegram Desktop/tdata/user_data/media_cache", "Telegram Desktop/tdata/user_data/cache"]));
+    add!(Risk::Rebuild, "Discord", t!("Кеш картинок и интерфейса. Создастся заново.", "Image and UI cache. It will be recreated.", ja: "画像と UI のキャッシュです。再作成されます。", pt: "Cache de imagens e da interface. Será recriado.", zh: "图片和界面缓存。会自动重建。", es: "Caché de imágenes y de la interfaz. Se volverá a crear.", de: "Bild- und Oberflächen-Cache. Er wird neu erstellt.", fr: "Cache des images et de l’interface. Il sera recréé.", tr: "Resim ve arayüz önbelleği. Yeniden oluşturulur.", tw: "圖片與介面快取。系統會自動重建。", uk: "Кеш зображень та інтерфейсу. Створиться заново."), at(&roam, &["discord/Cache", "discord/Code Cache", "discord/GPUCache"]));
+    add!(Risk::Rebuild, "Microsoft Teams", t!("Кеш интерфейса и вложений. Создастся заново.", "UI and attachment cache. It will be recreated.", ja: "UI と添付ファイルのキャッシュです。再作成されます。", pt: "Cache da interface e de anexos. Será recriado.", zh: "界面和附件缓存。会自动重建。", es: "Caché de la interfaz y de los adjuntos. Se volverá a crear.", de: "Oberflächen- und Anhangs-Cache. Er wird neu erstellt.", fr: "Cache de l’interface et des pièces jointes. Il sera recréé.", tr: "Arayüz ve ek önbelleği. Yeniden oluşturulur.", tw: "介面與附件快取。系統會自動重建。", uk: "Кеш інтерфейсу та вкладень. Створиться заново."), at(&roam, &["Microsoft/Teams/Cache", "Microsoft/Teams/blob_storage", "Microsoft/Teams/GPUCache", "Microsoft/Teams/tmp"]));
+    add!(Risk::Rebuild, "Visual Studio Code", t!("Кеш редактора. Создастся заново.", "Editor cache. It will be recreated.", ja: "エディターのキャッシュです。再作成されます。", pt: "Cache do editor. Será recriado.", zh: "编辑器缓存。会自动重建。", es: "Caché del editor. Se volverá a crear.", de: "Editor-Cache. Er wird neu erstellt.", fr: "Cache de l’éditeur. Il sera recréé.", tr: "Editör önbelleği. Yeniden oluşturulur.", tw: "編輯器快取。系統會自動重建。", uk: "Кеш редактора. Створиться заново."), at(&roam, &["Code/Cache", "Code/CachedData", "Code/GPUCache", "Code/Code Cache"]));
+    add!(Risk::Rebuild, t!("Кеш шейдеров видеокарты (NVIDIA, AMD, DirectX)", "GPU shader cache (NVIDIA, AMD, DirectX)", ja: "GPU シェーダー キャッシュ (NVIDIA、AMD、DirectX)", pt: "Cache de shaders da GPU (NVIDIA, AMD, DirectX)", zh: "GPU 着色器缓存（NVIDIA、AMD、DirectX）", es: "Caché de sombreadores de la GPU (NVIDIA, AMD, DirectX)", de: "GPU-Shader-Cache (NVIDIA, AMD, DirectX)", fr: "Cache des nuanceurs GPU (NVIDIA, AMD, DirectX)", tr: "GPU shader önbelleği (NVIDIA, AMD, DirectX)", tw: "GPU 著色器快取（NVIDIA、AMD、DirectX）", uk: "Кеш шейдерів відеокарти (NVIDIA, AMD, DirectX)"), t!("Игры пересоберут его сами, первый запуск игры может чуть подтормаживать.", "Games rebuild it themselves, the first launch of a game may stutter a little.", ja: "ゲームが自動的に再構築します。ゲームの初回起動時に少しカクつくことがあります。", pt: "Os jogos o recriam sozinhos; a primeira abertura de um jogo pode engasgar um pouco.", zh: "游戏会自行重建，首次启动游戏时可能略有卡顿。", es: "Los juegos la reconstruyen solos; el primer inicio de un juego puede dar algunos tirones.", de: "Spiele bauen ihn selbst neu auf, der erste Start eines Spiels kann etwas ruckeln.", fr: "Les jeux le reconstruisent eux-mêmes ; leur premier démarrage peut être légèrement saccadé.", tr: "Oyunlar bunu yeniden oluşturur; ilk açılışta kısa takılmalar olabilir.", tw: "遊戲會自行重建，首次啟動遊戲時可能會稍微頓一下。", uk: "Ігри перезберуть його самі, перший запуск гри може трохи пригальмовувати."),
         at(&local, &["NVIDIA/DXCache", "NVIDIA/GLCache", "D3DSCache", "AMD/DxCache", "AMD/DxcCache"]));
-    add(Risk::Rebuild, t!("Steam: кеш браузера", "Steam: browser cache", ja: "Steam: ブラウザー キャッシュ", pt: "Steam: cache do navegador", zh: "Steam：浏览器缓存", es: "Steam: caché del navegador", de: "Steam: Browser-Cache", fr: "Steam : cache du navigateur", tr: "Steam: tarayıcı önbelleği", tw: "Steam：瀏覽器快取", uk: "Steam: кеш браузера"), t!("Кеш встроенного браузера Steam. Игры не затрагиваются.", "Cache of Steam's built-in browser. Games are not touched.", ja: "Steam 内蔵ブラウザーのキャッシュです。ゲームには影響しません。", pt: "Cache do navegador integrado do Steam. Os jogos não são afetados.", zh: "Steam 内置浏览器的缓存。不会影响游戏。", es: "Caché del navegador integrado de Steam. No se tocan los juegos.", de: "Cache des in Steam eingebauten Browsers. Spiele bleiben unberührt.", fr: "Cache du navigateur intégré à Steam. Les jeux ne sont pas concernés.", tr: "Steam'in yerleşik tarayıcısının önbelleği. Oyunlara dokunulmaz.", tw: "Steam 內建瀏覽器的快取。不會影響遊戲檔案。", uk: "Кеш вбудованого браузера Steam. Ігри не зачіпаються."), at(&local, &["Steam/htmlcache"]));
-    add(Risk::Rebuild, t!("Кеши программистов (cargo, npm, pip, NuGet)", "Developer caches (cargo, npm, pip, NuGet)", ja: "開発者向けキャッシュ (cargo、npm、pip、NuGet)", pt: "Caches de desenvolvedor (cargo, npm, pip, NuGet)", zh: "开发者缓存（cargo、npm、pip、NuGet）", es: "Cachés de desarrollo (cargo, npm, pip, NuGet)", de: "Entwickler-Caches (cargo, npm, pip, NuGet)", fr: "Caches de développement (cargo, npm, pip, NuGet)", tr: "Geliştirici önbellekleri (cargo, npm, pip, NuGet)", tw: "開發人員快取（cargo、npm、pip、NuGet）", uk: "Кеші розробників (cargo, npm, pip, NuGet)"), t!("Скачанные пакеты. Загрузятся снова при следующей сборке.", "Downloaded packages. They download again on the next build.", ja: "ダウンロード済みのパッケージです。次回のビルドで再ダウンロードされます。", pt: "Pacotes baixados. Eles são baixados de novo na próxima compilação.", zh: "已下载的软件包。下次构建时会重新下载。", es: "Paquetes descargados. Se vuelven a descargar en la próxima compilación.", de: "Heruntergeladene Pakete. Sie werden beim nächsten Build erneut heruntergeladen.", fr: "Paquets téléchargés. Ils seront téléchargés à nouveau à la prochaine compilation.", tr: "İndirilen paketler. Sonraki derlemede yeniden indirilir.", tw: "已下載的套件。下次建置時會重新下載。", uk: "Завантажені пакети. Завантажаться знову під час наступної збірки."),
+    add!(Risk::Rebuild, t!("Steam: кеш браузера", "Steam: browser cache", ja: "Steam: ブラウザー キャッシュ", pt: "Steam: cache do navegador", zh: "Steam：浏览器缓存", es: "Steam: caché del navegador", de: "Steam: Browser-Cache", fr: "Steam : cache du navigateur", tr: "Steam: tarayıcı önbelleği", tw: "Steam：瀏覽器快取", uk: "Steam: кеш браузера"), t!("Кеш встроенного браузера Steam. Игры не затрагиваются.", "Cache of Steam's built-in browser. Games are not touched.", ja: "Steam 内蔵ブラウザーのキャッシュです。ゲームには影響しません。", pt: "Cache do navegador integrado do Steam. Os jogos não são afetados.", zh: "Steam 内置浏览器的缓存。不会影响游戏。", es: "Caché del navegador integrado de Steam. No se tocan los juegos.", de: "Cache des in Steam eingebauten Browsers. Spiele bleiben unberührt.", fr: "Cache du navigateur intégré à Steam. Les jeux ne sont pas concernés.", tr: "Steam'in yerleşik tarayıcısının önbelleği. Oyunlara dokunulmaz.", tw: "Steam 內建瀏覽器的快取。不會影響遊戲檔案。", uk: "Кеш вбудованого браузера Steam. Ігри не зачіпаються."), at(&local, &["Steam/htmlcache"]));
+    add!(Risk::Rebuild, t!("Кеши программистов (cargo, npm, pip, NuGet)", "Developer caches (cargo, npm, pip, NuGet)", ja: "開発者向けキャッシュ (cargo、npm、pip、NuGet)", pt: "Caches de desenvolvedor (cargo, npm, pip, NuGet)", zh: "开发者缓存（cargo、npm、pip、NuGet）", es: "Cachés de desarrollo (cargo, npm, pip, NuGet)", de: "Entwickler-Caches (cargo, npm, pip, NuGet)", fr: "Caches de développement (cargo, npm, pip, NuGet)", tr: "Geliştirici önbellekleri (cargo, npm, pip, NuGet)", tw: "開發人員快取（cargo、npm、pip、NuGet）", uk: "Кеші розробників (cargo, npm, pip, NuGet)"), t!("Скачанные пакеты. Загрузятся снова при следующей сборке.", "Downloaded packages. They download again on the next build.", ja: "ダウンロード済みのパッケージです。次回のビルドで再ダウンロードされます。", pt: "Pacotes baixados. Eles são baixados de novo na próxima compilação.", zh: "已下载的软件包。下次构建时会重新下载。", es: "Paquetes descargados. Se vuelven a descargar en la próxima compilación.", de: "Heruntergeladene Pakete. Sie werden beim nächsten Build erneut heruntergeladen.", fr: "Paquets téléchargés. Ils seront téléchargés à nouveau à la prochaine compilation.", tr: "İndirilen paketler. Sonraki derlemede yeniden indirilir.", tw: "已下載的套件。下次建置時會重新下載。", uk: "Завантажені пакети. Завантажаться знову під час наступної збірки."),
         [at(&home, &[".cargo/registry/cache", ".cargo/registry/src"]), at(&local, &["npm-cache", "pip/cache", "NuGet/v3-cache"]), at(&roam, &["npm-cache"])].concat());
     if let Some(w) = win.as_ref().and_then(|w| w.parent()) {
         v.push(Item { risk: Risk::Ask, how: How::Remove, label: t!("Windows.old (прежняя версия Windows)", "Windows.old (previous Windows version)", ja: "Windows.old (以前の Windows)", pt: "Windows.old (versão anterior do Windows)", zh: "Windows.old（以前的 Windows 版本）", es: "Windows.old (versión anterior de Windows)", de: "Windows.old (vorherige Windows-Version)", fr: "Windows.old (version précédente de Windows)", tr: "Windows.old (önceki Windows sürümü)", tw: "Windows.old（舊版 Windows）", uk: "Windows.old (попередня версія Windows)").into(),
-            note: t!("Нужна только для отката на старую Windows.", "Only needed to roll back to the old Windows.", ja: "以前の Windows に戻すときにのみ必要です。", pt: "Necessário apenas para voltar ao Windows anterior.", zh: "仅在回滚到旧版 Windows 时才需要。", es: "Solo hace falta para volver al Windows anterior.", de: "Wird nur zum Zurücksetzen auf das alte Windows benötigt.", fr: "Nécessaire uniquement pour restaurer l’ancienne version de Windows.", tr: "Yalnızca eski Windows sürümüne dönmek için gerekli.", tw: "僅在回復至舊版 Windows 時需要。", uk: "Потрібна лише для відкату до старої Windows."), paths: vec![w.join("Windows.old")], bytes: 0 });
+            min_age: 0, idle: 0, note: t!("Нужна только для отката на старую Windows.", "Only needed to roll back to the old Windows.", ja: "以前の Windows に戻すときにのみ必要です。", pt: "Necessário apenas para voltar ao Windows anterior.", zh: "仅在回滚到旧版 Windows 时才需要。", es: "Solo hace falta para volver al Windows anterior.", de: "Wird nur zum Zurücksetzen auf das alte Windows benötigt.", fr: "Nécessaire uniquement pour restaurer l’ancienne version de Windows.", tr: "Yalnızca eski Windows sürümüne dönmek için gerekli.", tw: "僅在回復至舊版 Windows 時需要。", uk: "Потрібна лише для відкату до старої Windows."), paths: vec![w.join("Windows.old")], bytes: 0 });
     }
     v
 }
@@ -93,7 +125,8 @@ fn projects(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char) -> V
         let path = path_of(recs, id, drive).0;
         // installed apps ship their own node_modules (VS Code, Discord, Node, Unity...): deleting those breaks them
         let low = path.to_lowercase();
-        if low.contains("\\appdata\\") || low[3..].starts_with("program files") || low[3..].starts_with("windows") { continue; }
+        if low.contains("\\appdata\\") || ["program files", "windows", "programdata", "system volume information", "recovery", "$recycle.bin"].iter().any(|d| low[3..].starts_with(d)) { continue; }
+        if other_user(&low, &own_profile()) { continue; } // another user's projects are not ours to delete (A3-05)
         let p = PathBuf::from(path);
         if !idle(&p, 30) { continue; } // still being built or installed into: somebody is working here
         out.push((p, tot.get(&id).copied().unwrap_or(0)));
@@ -104,13 +137,13 @@ fn projects(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char) -> V
 /// Old installers and archives lying in Downloads (top level only).
 fn old_downloads() -> Option<Item> {
     const EXT: [&str; 7] = ["exe", "msi", "msix", "iso", "zip", "rar", "7z"];
-    let dl = env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads"))?;
+    let dl = guard::known(guard::Known::Downloads).filter(|d| guard::no_reparse(d))?;
     let paths: Vec<PathBuf> = fs::read_dir(&dl).ok()?.flatten().filter(|e| {
         let p = e.path();
         e.metadata().is_ok_and(|m| m.is_file() && quiet_for(&m, 90)) && p.extension().is_some_and(|x| EXT.contains(&x.to_string_lossy().to_lowercase().as_str()))
     }).map(|e| e.path()).collect();
     Some(Item { risk: Risk::Ask, how: How::Quarantine, label: tf!("Старые установщики и архивы в «Загрузках» ({} шт., старше 90 дней)", "Old installers and archives in Downloads ({} items, older than 90 days)", ja: "ダウンロード フォルダー内の古いインストーラーとアーカイブ ({} 個、90 日以上前)", pt: "Instaladores e arquivos antigos em Downloads ({} itens, com mais de 90 dias)", zh: "下载文件夹中的旧安装程序和压缩包（{} 项，超过 90 天）", es: "Instaladores y archivos comprimidos viejos en Descargas ({} elementos, de más de 90 días)", de: "Alte Installationsprogramme und Archive in Downloads ({} Elemente, älter als 90 Tage)", fr: "Anciens installeurs et archives dans Téléchargements ({} éléments datant de plus de 90 jours)", tr: "İndirilenler'deki eski kurucular ve arşivler ({} öğe, 90 günden eski)", tw: "「下載」資料夾中的舊安裝程式與壓縮檔（{} 個項目，超過 90 天）", uk: "Старі інсталятори й архіви в теці «Завантаження» ({} шт., старші за 90 днів)", paths.len()),
-        note: t!("Скорее всего, программы уже установлены.", "Most likely the programs are already installed.", ja: "おそらくそのプログラムはすでにインストール済みです。", pt: "Provavelmente os programas já estão instalados.", zh: "程序很可能已经安装。", es: "Lo más probable es que esos programas ya estén instalados.", de: "Die Programme sind höchstwahrscheinlich bereits installiert.", fr: "Les programmes sont probablement déjà installés.", tr: "Programlar büyük olasılıkla zaten yüklü.", tw: "這些程式多半已經安裝完成。", uk: "Найімовірніше, програми вже встановлено."), paths, bytes: 0 })
+        min_age: 90, idle: 0, note: t!("Скорее всего, программы уже установлены.", "Most likely the programs are already installed.", ja: "おそらくそのプログラムはすでにインストール済みです。", pt: "Provavelmente os programas já estão instalados.", zh: "程序很可能已经安装。", es: "Lo más probable es que esos programas ya estén instalados.", de: "Die Programme sind höchstwahrscheinlich bereits installiert.", fr: "Les programmes sont probablement déjà installés.", tr: "Programlar büyük olasılıkla zaten yüklü.", tw: "這些程式多半已經安裝完成。", uk: "Найімовірніше, програми вже встановлено."), paths, bytes: 0 })
 }
 
 /// Biggest forgotten videos/archives/installers in the user's own folders (not cloud folders, not AppData).
@@ -125,8 +158,8 @@ fn big_old(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, skip:
     for (s, id) in c {
         let p = PathBuf::from(path_of(recs, id, drive).0);
         let low = p.to_string_lossy().to_lowercase();
-        if !low[3..].starts_with("users\\") || NO.iter().any(|k| low.contains(k)) || skip.contains(&p) || !p.metadata().is_ok_and(|m| quiet_for(&m, 180)) { continue; }
-        out.push(Item { risk: Risk::Ask, how: How::Quarantine, label: p.to_string_lossy().into(), note: t!("Большой файл, который давно не открывали.", "A large file that has not been opened for a long time.", ja: "長期間開かれていない大きなファイルです。", pt: "Um arquivo grande que não é aberto há muito tempo.", zh: "很久没有打开过的大文件。", es: "Un archivo grande que no se abre desde hace mucho.", de: "Eine große Datei, die lange nicht geöffnet wurde.", fr: "Fichier volumineux qui n’a pas été ouvert depuis longtemps.", tr: "Uzun süredir açılmamış büyük bir dosya.", tw: "很久沒有開啟過的大型檔案。", uk: "Великий файл, який давно не відкривали."), paths: vec![p], bytes: s });
+        if !low[3..].starts_with("users\\") || other_user(&low, &own_profile()) || NO.iter().any(|k| low.contains(k)) || skip.contains(&p) || !p.metadata().is_ok_and(|m| quiet_for(&m, 180)) { continue; }
+        out.push(Item { risk: Risk::Ask, how: How::Quarantine, label: p.to_string_lossy().into(), min_age: 180, idle: 0, note: t!("Большой файл, который давно не открывали.", "A large file that has not been opened for a long time.", ja: "長期間開かれていない大きなファイルです。", pt: "Um arquivo grande que não é aberto há muito tempo.", zh: "很久没有打开过的大文件。", es: "Un archivo grande que no se abre desde hace mucho.", de: "Eine große Datei, die lange nicht geöffnet wurde.", fr: "Fichier volumineux qui n’a pas été ouvert depuis longtemps.", tr: "Uzun süredir açılmamış büyük bir dosya.", tw: "很久沒有開啟過的大型檔案。", uk: "Великий файл, який давно не відкривали."), paths: vec![p], bytes: s });
         if out.len() == 15 { break; }
     }
     out
@@ -153,31 +186,38 @@ fn select(s: &str, sel: &mut [bool]) {
 }
 
 
+mod guard;
 mod quarantine;
 
 pub use quarantine::{purge, restore};
 use quarantine::{quarantine, remove};
 #[cfg(test)]
+pub use guard::wipe;
+#[cfg(test)]
 use quarantine::{parse, save};
 
 pub fn clean(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, apply: bool, ask: bool, all: bool, safe_only: bool) {
+    let cutoff = SystemTime::now(); // nothing created or touched after this is deleted, however long the prompt sits (A3-03)
     let mut items = rules();
-    // Portable programs ship node_modules next to package.json too and cannot be told from a project: never picked by default.
+    // Portable programs ship node_modules/target next to package.json/Cargo.toml too and cannot be told from a project: never picked by default (A3-06).
     let (node, target): (Vec<_>, Vec<_>) = projects(recs, tot, drive).into_iter().partition(|(p, _)| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("node_modules")));
     for (risk, list, label, note) in [
-        (Risk::Rebuild, target, t!("Папки сборки Rust (target)", "Rust build folders (target)", tw: "Rust 建置資料夾 (target)", uk: "Теки збірки Rust (target)"), t!("Пересоберутся при следующей сборке.", "They are rebuilt on the next build.", tw: "下次建置時會自動重新產生。", uk: "Перезберуться під час наступної збірки.")),
+        (Risk::Ask, target, t!("Папки сборки Rust (target)", "Rust build folders (target)", tw: "Rust 建置資料夾 (target)", uk: "Теки збірки Rust (target)"), t!("Проекты пересоберут их при следующей сборке, а переносные программы с такой папкой перестанут работать.", "Projects rebuild them on the next build, portable programs that carry such a folder stop working.", tw: "專案下次建置時會重新產生，但內含此資料夾的可攜式程式將會無法運作。", uk: "Проєкти перезберуть їх під час наступної збірки, а портативні програми з такою текою перестануть працювати.")),
         (Risk::Ask, node, t!("Папки node_modules", "node_modules folders", tw: "node_modules 資料夾", uk: "Теки node_modules"), t!("Проекты восстановят их через npm install, а переносные программы с такими папками перестанут работать.", "Projects get them back with npm install, portable programs that carry such folders stop working.", tw: "專案可透過 npm install 還原，但內含此資料夾的可攜式程式將會無法運作。", uk: "Проєкти відновлять їх через npm install, а портативні програми з такими теками перестануть працювати.")),
     ] {
-        items.push(Item { risk, how: How::Remove, label: label.into(), note, bytes: list.iter().map(|x| x.1).sum(), paths: list.into_iter().map(|x| x.0).collect() });
+        items.push(Item { risk, how: How::Remove, label: label.into(), note, min_age: 0, idle: 30, bytes: list.iter().map(|x| x.1).sum(), paths: list.into_iter().map(|x| x.0).collect() });
     }
-    items.push(Item { risk: Risk::Ask, how: How::Wipe, label: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통", uk: "Кошик").into(), note: t!("Файлы, которые вы уже удалили.", "Files you have already deleted.", ja: "すでに削除したファイルです。", pt: "Arquivos que você já excluiu.", zh: "你已经删除的文件。", es: "Archivos que ya eliminaste.", de: "Dateien, die Sie bereits gelöscht haben.", fr: "Fichiers que vous avez déjà supprimés.", tr: "Zaten silmiş olduğun dosyalar.", tw: "您已經刪除的檔案。", uk: "Файли, які ви вже видалили."), paths: vec![PathBuf::from(format!("{drive}:\\$Recycle.Bin"))], bytes: 0 }); // per-user subfolders need admin
+    items.push(Item { risk: Risk::Ask, how: How::Wipe, min_age: 0, idle: 0, label: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통", uk: "Кошик").into(), note: t!("Файлы, которые вы уже удалили.", "Files you have already deleted.", ja: "すでに削除したファイルです。", pt: "Arquivos que você já excluiu.", zh: "你已经删除的文件。", es: "Archivos que ya eliminaste.", de: "Dateien, die Sie bereits gelöscht haben.", fr: "Fichiers que vous avez déjà supprimés.", tr: "Zaten silmiş olduğun dosyalar.", tw: "您已經刪除的檔案。", uk: "Файли, які ви вже видалили."), paths: vec![PathBuf::from(format!("{drive}:\\$Recycle.Bin"))], bytes: 0 }); // per-user subfolders need admin
     let dl = old_downloads();
     let skip = dl.as_ref().map(|d| d.paths.clone()).unwrap_or_default();
     items.extend(dl);
     items.extend(big_old(recs, tot, drive, &skip));
     items.retain_mut(|i| {
-        i.paths.retain(|p| p.exists());
-        if i.bytes == 0 { i.bytes = i.paths.iter().map(|p| size_of(p)).sum(); }
+        let before = i.paths.len();
+        i.paths.retain(|p| guard::ok(p));
+        if i.bytes == 0 || i.paths.len() != before {
+            i.bytes = i.paths.iter().map(|p| if i.how == How::Wipe { guard::deletable_size(p, cutoff, i.min_age) } else { size_of(p) }).sum();
+        }
         i.bytes >= 1 << 20 // crumbs (an "empty" recycle bin is 987 bytes) are noise
     });
     items.sort_by_key(|i| (i.risk as u8, Reverse(i.bytes)));
@@ -208,18 +248,23 @@ pub fn clean(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, app
     if !sel.contains(&true) { if ask { line(t!("Ничего не удалено. Нажмите Enter, чтобы закрыть.", "Nothing was deleted. Press Enter to close.", ja: "何も削除されませんでした。Enter キーを押すと閉じます。", pt: "Nada foi excluído. Pressione Enter para fechar.", zh: "未删除任何内容。按 Enter 关闭。", es: "No se eliminó nada. Pulsa Enter para cerrar.", de: "Es wurde nichts gelöscht. Drücken Sie Enter zum Schließen.", fr: "Aucun élément n’a été supprimé. Appuyez sur Entrée pour fermer.", tr: "Hiçbir şey silinmedi. Kapatmak için Enter'a bas.", tw: "未刪除任何項目。按 Enter 鍵關閉。", uk: "Нічого не видалено. Натисніть Enter, щоб закрити.")); } return; }
 
     purge(drive, false);
-    let log = env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("rs-du")).unwrap_or_default();
+    let log = guard::known(guard::Known::Local).map(|l| l.join("rs-du")).unwrap_or_default();
     let _ = fs::create_dir_all(&log);
-    if let Ok(mut f) = fs::File::create(log.join("clean-log.txt")) {
-        for (i, _) in items.iter().zip(&sel).filter(|(_, s)| **s) { for p in &i.paths { let _ = writeln!(f, "{}\t{}", i.bytes, p.display()); } }
+    if !log.as_os_str().is_empty() {
+        if let Ok(mut f) = fs::File::create(log.join("clean-log.txt")) {
+            for (i, _) in items.iter().zip(&sel).filter(|(_, s)| **s) { for p in &i.paths { let _ = writeln!(f, "{}\t{}", i.bytes, p.display()); } }
+        }
     }
     let (stamp, mut seq, mut freed, mut held) = (now(), 0, 0u64, 0u64);
     for (i, _) in items.iter().zip(&sel).filter(|(_, s)| **s) {
         for p in &i.paths {
+            if !guard::ok(p) {
+                continue; // swapped for a junction, or no longer a safe root, since the scan
+            }
             match i.how {
-                How::Wipe => wipe(p),
-                How::Remove => remove(p),
-                How::Quarantine => { seq += 1; if !quarantine(p, stamp, seq) { println!("{}", tf!("не удалось убрать: {}", "could not remove: {}", ja: "削除できませんでした: {}", pt: "não foi possível remover: {}", zh: "无法移除：{}", es: "no se pudo eliminar: {}", de: "konnte nicht entfernt werden: {}", fr: "impossible de supprimer : {}", tr: "kaldırılamadı: {}", tw: "無法移除：{}", uk: "не вдалося прибрати: {}", p.display())); } }
+                How::Wipe => guard::wipe(p, cutoff, i.min_age),
+                How::Remove => if i.idle == 0 || idle(p, i.idle) { remove(p) },
+                How::Quarantine => { seq += 1; if !(p.metadata().is_ok_and(|m| quiet_for(&m, i.min_age)) && quarantine(p, stamp, seq)) { println!("{}", tf!("не удалось убрать: {}", "could not remove: {}", ja: "削除できませんでした: {}", pt: "não foi possível remover: {}", zh: "无法移除：{}", es: "no se pudo eliminar: {}", de: "konnte nicht entfernt werden: {}", fr: "impossible de supprimer : {}", tr: "kaldırılamadı: {}", tw: "無法移除：{}", uk: "не вдалося прибрати: {}", p.display())); } }
             }
         }
         let left: u64 = i.paths.iter().map(|p| size_of(p)).sum();
@@ -245,6 +290,14 @@ mod tests {
         select("n", &mut s); assert_eq!(s, [false; 4]);
         for no in ["no", "q", "нет", "exit", "1 no"] { let mut s = [true; 4]; select(no, &mut s); assert_eq!(s, [false; 4], "{no}"); }
         select("a", &mut s); assert_eq!(s, [true; 4]);
+    }
+
+    #[test]
+    fn other_users_profiles_are_out_of_scope() {
+        assert!(other_user(r"c:\users\alice\proj\target", "bob"));
+        assert!(!other_user(r"c:\users\bob\proj\target", "bob"));
+        assert!(!other_user(r"d:\work\target", "bob"));
+        assert!(!other_user(r"c:\users\", "bob"));
     }
 
     #[test]
