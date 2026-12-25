@@ -199,8 +199,11 @@ fn layout_grid(list: HWND, persist_new: bool) {
             None => later.push(i),
         }
     }
-    // a screen not settled yet (boot) must not overwrite the saved layout (#288)
-    let only_new = !later.is_empty() && later.iter().all(|&i| !old.contains_key(&names[i]));
+    // a screen not settled yet (boot) must not overwrite the saved layout (#288);
+    // an existing but unreadable/empty positions file is a failed load, not "all new":
+    // saving the fallback columns would destroy the arranged layout on disk.
+    let load_failed = old.is_empty() && pos_file().exists();
+    let only_new = !load_failed && !later.is_empty() && later.iter().all(|&i| !old.contains_key(&names[i]));
     for i in later {
         let c = g.free(&taken, None);
         taken.insert(c);

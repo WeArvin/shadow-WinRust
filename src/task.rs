@@ -44,7 +44,7 @@ impl Task<'_> {
             (When::Logon, None) => "<LogonTrigger/>".into(),
             (When::OnDemand, _) => String::new(),
             (When::BootAndDaily, _) => "<BootTrigger><Delay>PT5M</Delay></BootTrigger><CalendarTrigger><StartBoundary>2000-01-01T12:00:00</StartBoundary><RandomDelay>PT4H</RandomDelay><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>".into(),
-            (When::BootWatch, _) => "<BootTrigger><Delay>PT30S</Delay></BootTrigger>".into(),
+            (When::BootWatch, _) => "<BootTrigger><Delay>PT10M</Delay></BootTrigger>".into(),
         };
         let principal = match &user {
             Some(u) => format!("<UserId>{u}</UserId><LogonType>InteractiveToken</LogonType>"),
@@ -193,7 +193,7 @@ mod tests {
         let d = Task { name: "d", exe: Path::new(r"C:\d.exe"), args: "", user: Some("S-1-5-21-1"), highest: true, when: When::OnDemand }.xml();
         assert!(d.contains("<Triggers></Triggers>") && d.contains("<MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>"));
         let w = Task { name: "w", exe: Path::new(r"C:\w.exe"), args: "autoupdate watch", user: None, highest: true, when: When::BootWatch }.xml();
-        assert!(w.contains("<BootTrigger><Delay>PT30S</Delay></BootTrigger>"));
+        assert!(w.contains("<BootTrigger><Delay>PT10M</Delay></BootTrigger>"));
         assert!(w.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") && !w.contains("RunOnlyIfNetworkAvailable"));
     }
 }
