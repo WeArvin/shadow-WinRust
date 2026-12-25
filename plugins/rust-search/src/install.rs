@@ -25,8 +25,8 @@ pub(crate) fn task_script(drives: &[char], exe: &str, sid: &str) -> String {
     format!(
         "$off = @(Get-ScheduledTask -TaskName '{TASK}-*' -ErrorAction SilentlyContinue | Where-Object State -eq 'Disabled' | ForEach-Object TaskName); \
          Unregister-ScheduledTask -TaskName {TASK} -Confirm:$false -ErrorAction SilentlyContinue; \
-         $t = New-ScheduledTaskTrigger -AtStartup; \
-         $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4 -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); \
+         $t = New-ScheduledTaskTrigger -AtStartup; $t.Delay = 'PT3M'; \
+         $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 7 -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); \
          foreach ($d in {list}) {{ \
            $n = \"{TASK}-$d\"; \
            $a = New-ScheduledTaskAction -Execute '{exe}' -Argument \"-d $d --serve --allow {sid}\"; \
